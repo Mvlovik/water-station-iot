@@ -10,6 +10,8 @@
 
 static uint32_t s_last_live = 0;
 static uint32_t s_last_batch = 0;
+static uint32_t s_last_cfg_req = 0;
+static bool     s_was_online = false;
 
 static bool json_number(const String &line, const char *key, float &out)
 {
@@ -165,6 +167,17 @@ void loop()
 {
     UART_Loop();
     Net_Loop();
+
+    if (g_stm32_online && !s_was_online) {
+        UART_RequestConfig();
+        UART_RequestState();
+    }
+    s_was_online = g_stm32_online;
+
+    if (!g_config_valid && (millis() - s_last_cfg_req) >= 5000u) {
+        s_last_cfg_req = millis();
+        UART_RequestConfig();
+    }
 
     if (Net_IsAp()) {
         AP_Loop();
