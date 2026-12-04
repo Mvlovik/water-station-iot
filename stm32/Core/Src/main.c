@@ -4,9 +4,11 @@
 #include "button.h"
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 #include "settings.h"
 #include "current_sensor.h"
 #include "uart.h"
+#include "protocol.h"
 #include "speaker.h"
 //#include "error_store.h"
 IWDG_HandleTypeDef hiwdg;
@@ -19,27 +21,8 @@ IWDG_HandleTypeDef hiwdg;
 #define STICKING_SETTLE_MS   400u
 #define STARTUP_SETTLE_MS   2000u
 
-#define CURRENT_PUMP_OVER 7.0f
-#define CURRENT_PUMP_LOW 2.0f
-#define CURRENT_WATERING_OVER 8.0f
-#define CURRENT_WATERING_LOW 2.5f
 #define CURRENT_PUMP_STICKING 1.5f
 #define CURRENT_WATERING_STICKING 1.5f
-
-const uint32_t PUMP_TIMEOUT_SECONDS = 10*60;
-
-
-typedef enum {
-    IDLE = 0,
-    CRITICAL_PUMP_TIMEOUT   = 1 << 0,
-    ERROR_PRESSURE_SENSOR   = 1 << 1,
-    CURRENT_PUMP  	        = 1 << 2,
-    CURRENT_WATERING        = 1 << 3,
-    ERROR_CURRENT_SENSOR    = 1 << 4,
-    STICKING                = 1 << 5,
-    CURRENT2                = 1 << 6,
-    CURRENT3                = 1 << 7,
-} StationErrorState;
 
 float currentPump = 0.0f;
 float currentWatering = 0.0f;
@@ -51,6 +34,8 @@ static uint32_t s_pumpOverTick          = 0;
 static uint32_t s_pumpLowTick           = 0;
 static uint32_t s_wateringOverTick      = 0;
 static uint32_t s_wateringLowTick       = 0;
+static uint32_t s_pumpStuckTick         = 0;
+static uint32_t s_wateringStuckTick     = 0;
 
 static bool     s_pumpWasActuallyOn     = false;
 static uint32_t s_pumpOffTick           = 0;
@@ -63,7 +48,7 @@ bool pupmIsActive = false;
 volatile uint32_t systemTick            = 0;
 volatile uint32_t lastTelemetrySend     = 0;
 volatile uint32_t lastLedBlink          = 0;
-const uint32_t TELEMETRY_INTERVAL_MS    = 60;
+const uint32_t TELEMETRY_INTERVAL_MS    = 200;
 void MX_IWDG_Init(void);
 
 
@@ -71,8 +56,8 @@ static uint32_t s_btnPressStartMs = 0;
 static bool s_resetFired    = false;
 
 bool errorStatus = false;
-uint8_t errorState = 0;
-static bool s_wasErrorFree = true;
+uint8_t pumpFaults = 0;
+uint8_t wateringFaults = 0;
 
 Button btnWatering2;  // PA9
 Button btnWateringOutdoor;          // PA8
@@ -105,6 +90,9 @@ void calcError(void);
 void telemetryTick(void);
 void calcUART(void);
 void buttonTick(void);
+static void sendCurrentConfig(uint8_t seq);
+static void buildTelemetry(ProtoTelemetry *t);
+static void clearFaults(uint8_t mask);
 
 int main(void)
 {
@@ -157,6 +145,7 @@ int main(void)
 
     RelayControl_Init();
     RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
+    sendCurrentConfig(0);
 
 	Speaker_Init(&speaker, &htim1, TIM_CHANNEL_1);
 	Speaker_BeepStartup(&speaker);
@@ -185,12 +174,11 @@ int main(void)
         lastTempC = pressureSensor.lastTemperatureC;
         //if (!XDB401_IsStale(&pressureSensor, XDB401_STALE_TIMEOUT_MS)) {
 
-		if (!errorStatus) {
-			RelayControl_UpdatePump(lastPressureBar);
-
-		} else if (RelayControl_IsPumpActive()) {
-			RelayControl_PumpOff();
-		}
+        if (pumpFaults == 0 && XDB401_IsDataValid(&pressureSensor)) {
+            RelayControl_UpdatePump(lastPressureBar);
+        } else if (RelayControl_IsPumpActive()) {
+            RelayControl_PumpOff();
+        }
 
 
         RelayControl_Tick();
@@ -244,15 +232,17 @@ void buttonTick(void) {
             // ничего не делаем (перезагрузка уже произошла)
         }
         else if (heldMs >= BTN_LONGPRESS_MS) {
-            RelayControl_SetWateringPriority(true);
-            RelayControl_WateringOn();
+            if (wateringFaults == 0) {
+                RelayControl_SetWateringPriority(true);
+                RelayControl_WateringOn();
+            }
         }
         else {
             if (RelayControl_IsWateringActive()) {
                 RelayControl_WateringOff();
                 RelayControl_ResetPriority();
                 Speaker_BeepStartup(&speaker);
-            } else if (!errorStatus) {
+            } else if (wateringFaults == 0) {
                 RelayControl_ResetPriority();
                 RelayControl_WateringOn();
                 Speaker_BeepStartup(&speaker);
@@ -262,7 +252,7 @@ void buttonTick(void) {
     }
 
     // ---- Обработка кнопки PA8 ----
-    ButtonEvent evtToggle = Button_Update(&btnWateringToggle);
+    ButtonEvent evtToggle = Button_Update(&btnWateringOutdoor);
 
     if (evtToggle == BTN_EVENT_PRESS) {
         s_btnTogglePressStartMs = HAL_GetTick();
@@ -273,7 +263,7 @@ void buttonTick(void) {
         if (heldMs < BTN_LONGPRESS_MS) {   // короткое нажатие (< 3 с)
             if (RelayControl_IsWateringActive()) {
                 RelayControl_WateringOff();
-            } else {
+            } else if (wateringFaults == 0) {
                 RelayControl_WateringOn();
             }
             Speaker_BeepStartup(&speaker);
@@ -283,128 +273,288 @@ void buttonTick(void) {
 
 }
 
-void calcUART(void) {
-	float new_pressureMin = 0.0f;
-	float new_pressureMax = 0.0f;
-	uint8_t pumpAction = 0;
-
-	switch (UART_read(&new_pressureMin, &new_pressureMax, &pumpAction))
-	{
-	case UART_CMD_SET_PRESSURE_RANGE:
-		settings.pressureOn  = new_pressureMin;
-		settings.pressureOff = new_pressureMax;
-		RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
-		Settings_Save(&settings);
-		Speaker_BeepStartup(&speaker);
-		break;
-
-	case UART_CMD_PUMP_ACTION:
-		if (pumpAction & PUMP1_ON)  RelayControl_PumpOn();
-		if (pumpAction & PUMP1_OFF) RelayControl_PumpOff();
-		if (pumpAction & PUMP2_ON)  RelayControl_WateringOn();
-		if (pumpAction & PUMP2_OFF) RelayControl_WateringOff();
-		Speaker_BeepStartup(&speaker);
-		break;
-
-	default:
-		break;
-	}
+static int16_t clamp_current_ma(float amps)
+{
+    if (amps > 32.767f) amps = 32.767f;
+    if (amps < -32.768f) amps = -32.768f;
+    return (int16_t)(amps * 1000.0f + (amps >= 0.0f ? 0.5f : -0.5f));
 }
 
-void telemetryTick(void) {
-	uint32_t now = HAL_GetTick();
-	if ((now - lastTelemetrySend) < TELEMETRY_INTERVAL_MS) return;
-	lastTelemetrySend = now;
-
-	uint8_t status = 0;
-
-	if (RelayControl_IsPumpActuallyOn()) status |= (1 << 0);
-	if (RelayControl_IsWateringActuallyOn()) status |= (1 << 1);
-	if (RelayControl_IsPumpActive()) status |= (1 << 2);
-	if (RelayControl_IsWateringActive()) status |= (1 << 3);
-	if (RelayControl_IsWateringPriority()) status |= (1 << 4);
-	if (btnEvt == BTN_EVENT_HOLD) status |= (1 << 5);
-
-	UART_sendTelemetry(lastPressureBar, currentPump, currentWatering, errorState, lastTempC, status);
+static int16_t clamp_temp_cc(float celsius)
+{
+    if (celsius > 327.67f) celsius = 327.67f;
+    if (celsius < -327.68f) celsius = -327.68f;
+    return (int16_t)(celsius * 100.0f + (celsius >= 0.0f ? 0.5f : -0.5f));
 }
 
-void ledTick(void) {
-	uint32_t now = HAL_GetTick();
-	if (errorStatus) {
-		if ((now - lastLedBlink) >= 300) {
-			lastLedBlink = now;
-			HAL_GPIO_WritePin(
-					GPIOB,
-					GPIO_PIN_3,
-					HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) ? GPIO_PIN_RESET : GPIO_PIN_SET);
-		}
-		return;
-	}
-
-	if (wateringIsActive || pupmIsActive) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
-	else HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+static void sendCurrentConfig(uint8_t seq)
+{
+    ProtoConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.version = 1;
+    cfg.pressure_on_cbar  = (uint16_t)(settings.pressureOn * 100.0f + 0.5f);
+    cfg.pressure_off_cbar = (uint16_t)(settings.pressureOff * 100.0f + 0.5f);
+    cfg.pump_max_time_s   = settings.pumpMaxTimeSession;
+    cfg.pump_current_min_ca     = (uint16_t)(settings.pumpCurrentMin * 100.0f + 0.5f);
+    cfg.pump_current_max_ca     = (uint16_t)(settings.pumpCurrentMax * 100.0f + 0.5f);
+    cfg.watering_current_min_ca = (uint16_t)(settings.wateringCurrentMin * 100.0f + 0.5f);
+    cfg.watering_current_max_ca = (uint16_t)(settings.wateringCurrentMax * 100.0f + 0.5f);
+    UART_sendConfig(&cfg, seq);
 }
 
-void calcError(void) {
-    uint8_t liveErrors = 0;
+static void buildTelemetry(ProtoTelemetry *t)
+{
+    memset(t, 0, sizeof(*t));
 
-    if (pupmIsActive && RelayControl_GetPumpSessionSeconds() > PUMP_TIMEOUT_SECONDS)
-        liveErrors |= CRITICAL_PUMP_TIMEOUT;
+    float p = lastPressureBar;
+    if (p < 0.0f) p = 0.0f;
+    if (p > 655.35f) p = 655.35f;
 
-    bool pumpOverNow = pupmIsActive && (currentPump > CURRENT_PUMP_OVER);
-    if (_debounce(pumpOverNow, &s_pumpOverTick, OVERCURRENT_DEBOUNCE_MS))
-        liveErrors |= CURRENT_PUMP;
+    t->pressure_cbar       = (uint16_t)(p * 100.0f + 0.5f);
+    t->pump_current_ma     = clamp_current_ma(currentPump);
+    t->watering_current_ma = clamp_current_ma(currentWatering);
+    t->temperature_cc      = clamp_temp_cc(lastTempC);
+    t->pump_faults         = pumpFaults;
+    t->watering_faults     = wateringFaults;
+    t->pump_mode           = (uint8_t)RelayControl_GetPumpMode();
+    t->priority            = (RelayControl_GetPriority() == RELAY_PRIORITY_WATERING) ? 1u : 0u;
+
+    uint8_t flags = 0;
+    if (RelayControl_IsPumpActuallyOn())     flags |= PROTO_FLAG_PUMP_ACTUAL;
+    if (RelayControl_IsWateringActuallyOn()) flags |= PROTO_FLAG_WATER_ACTUAL;
+    if (RelayControl_IsPumpActive())         flags |= PROTO_FLAG_PUMP_REQUESTED;
+    if (RelayControl_IsWateringActive())     flags |= PROTO_FLAG_WATER_REQUESTED;
+    if (XDB401_IsDataValid(&pressureSensor)) flags |= PROTO_FLAG_PRESSURE_VALID;
+    if (btnEvt == BTN_EVENT_HOLD)            flags |= PROTO_FLAG_BUTTON_HOLD;
+    t->flags = flags;
+
+    t->tick_ms = HAL_GetTick();
+}
+
+static void clearFaults(uint8_t mask)
+{
+    bool clear_pump  = (mask & 0x01u) != 0;
+    bool clear_water = (mask & 0x02u) != 0;
+
+    if (mask == 0xFFu) {
+        clear_pump = true;
+        clear_water = true;
+    }
+
+    if (clear_pump) {
+        pumpFaults = 0;
+        RelayControl_PumpOff();
+        RelayControl_SetPumpMode(RELAY_PUMP_MODE_WAIT_LOW, lastPressureBar);
+    }
+
+    if (clear_water) {
+        wateringFaults = 0;
+        RelayControl_WateringOff();
+    }
+
+    s_pumpOverTick = s_pumpLowTick = 0;
+    s_wateringOverTick = s_wateringLowTick = 0;
+    s_pumpStuckTick = s_wateringStuckTick = 0;
+
+    errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
+    if (!errorStatus) {
+        Speaker_Stop(&speaker);
+    }
+}
+
+void calcUART(void)
+{
+    UART_Command cmd;
+
+    while (UART_read(&cmd)) {
+        switch (cmd.type) {
+
+        case UART_CMD_GET_CONFIG:
+            sendCurrentConfig(cmd.seq);
+            break;
+
+        case UART_CMD_SET_CONFIG: {
+            Settings tmp = settings;
+            tmp.magic = SETTINGS_MAGIC;
+            tmp.pressureOn  = (float)cmd.config.pressure_on_cbar / 100.0f;
+            tmp.pressureOff = (float)cmd.config.pressure_off_cbar / 100.0f;
+            tmp.pumpMaxTimeSession = cmd.config.pump_max_time_s;
+            tmp.pumpCurrentMin = (float)cmd.config.pump_current_min_ca / 100.0f;
+            tmp.pumpCurrentMax = (float)cmd.config.pump_current_max_ca / 100.0f;
+            tmp.wateringCurrentMin = (float)cmd.config.watering_current_min_ca / 100.0f;
+            tmp.wateringCurrentMax = (float)cmd.config.watering_current_max_ca / 100.0f;
+
+            if (!Settings_ValuesValid(&tmp)) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_BAD_VALUE);
+                break;
+            }
+
+            if (Settings_Save(&tmp) != HAL_OK) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_INTERNAL);
+                break;
+            }
+
+            settings = tmp;
+            RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
+            UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_OK);
+            sendCurrentConfig(cmd.seq);
+            Speaker_BeepStartup(&speaker);
+            break;
+        }
+
+        case UART_CMD_SET_PUMP_MODE:
+            if (cmd.pump_mode > PROTO_PUMP_MODE_DISABLED) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_BAD_VALUE);
+            } else if (pumpFaults != 0 && cmd.pump_mode != PROTO_PUMP_MODE_DISABLED) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_BUSY);
+            } else {
+                RelayControl_SetPumpMode((RelayPumpMode)cmd.pump_mode, lastPressureBar);
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_OK);
+            }
+            break;
+
+        case UART_CMD_SET_WATERING:
+            if (cmd.watering_on > 1u) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_WATERING, PROTO_ACK_BAD_VALUE);
+            } else if (cmd.watering_on && wateringFaults != 0) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_WATERING, PROTO_ACK_BUSY);
+            } else {
+                if (cmd.watering_on) RelayControl_WateringOn();
+                else                 RelayControl_WateringOff();
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_WATERING, PROTO_ACK_OK);
+            }
+            break;
+
+        case UART_CMD_SET_PRIORITY:
+            if (cmd.priority > 1u) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_PRIORITY, PROTO_ACK_BAD_VALUE);
+            } else {
+                RelayControl_SetPriority(cmd.priority == 1u
+                                         ? RELAY_PRIORITY_WATERING
+                                         : RELAY_PRIORITY_PUMP);
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_PRIORITY, PROTO_ACK_OK);
+            }
+            break;
+
+        case UART_CMD_CLEAR_FAULTS:
+            clearFaults(cmd.clear_mask);
+            UART_sendAck(cmd.seq, PROTO_CMD_CLEAR_FAULTS, PROTO_ACK_OK);
+            break;
+
+        case UART_CMD_GET_STATE: {
+            ProtoTelemetry t;
+            buildTelemetry(&t);
+            UART_sendTelemetry(&t, cmd.seq);
+            break;
+        }
+
+        default:
+            break;
+        }
+    }
+}
+
+void telemetryTick(void)
+{
+    uint32_t now = HAL_GetTick();
+    if ((now - lastTelemetrySend) < TELEMETRY_INTERVAL_MS) return;
+    lastTelemetrySend = now;
+
+    ProtoTelemetry t;
+    buildTelemetry(&t);
+    UART_sendTelemetry(&t, 0);
+}
+
+void ledTick(void)
+{
+    uint32_t now = HAL_GetTick();
+    if (errorStatus) {
+        if ((now - lastLedBlink) >= 300) {
+            lastLedBlink = now;
+            HAL_GPIO_WritePin(
+                    GPIOB,
+                    GPIO_PIN_3,
+                    HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_3) ? GPIO_PIN_RESET : GPIO_PIN_SET);
+        }
+        return;
+    }
+
+    if (wateringIsActive || pupmIsActive) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
+    else HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
+}
+
+void calcError(void)
+{
+    uint8_t live_pump = 0;
+    uint8_t live_water = 0;
+    uint32_t now = HAL_GetTick();
+
+    if (pupmIsActive &&
+        RelayControl_GetPumpSessionSeconds() > settings.pumpMaxTimeSession) {
+        live_pump |= PROTO_PF_TIMEOUT;
+    }
+
+    bool pumpOverNow = pupmIsActive && (currentPump > settings.pumpCurrentMax);
+    if (_debounce(pumpOverNow, &s_pumpOverTick, OVERCURRENT_DEBOUNCE_MS)) {
+        live_pump |= PROTO_PF_CURRENT;
+    }
 
     bool pumpLowNow = pupmIsActive
-    		           && RelayControl_IsPumpActuallyOn()
-                       && ((HAL_GetTick() - s_pumpOnTick) > STARTUP_SETTLE_MS)
-                       && (currentPump < CURRENT_PUMP_LOW);
-    if (_debounce(pumpLowNow, &s_pumpLowTick, LOWCURRENT_DEBOUNCE_MS))
-        liveErrors |= CURRENT_PUMP;
+                   && RelayControl_IsPumpActuallyOn()
+                   && ((now - s_pumpOnTick) > STARTUP_SETTLE_MS)
+                   && (currentPump < settings.pumpCurrentMin);
+    if (_debounce(pumpLowNow, &s_pumpLowTick, LOWCURRENT_DEBOUNCE_MS)) {
+        live_pump |= PROTO_PF_CURRENT;
+    }
 
     bool wateringLowNow = wateringIsActive
-    		           && RelayControl_IsWateringActuallyOn()
-                       && ((HAL_GetTick() - s_wateringOnTick) > STARTUP_SETTLE_MS)
-                       && (currentWatering < CURRENT_WATERING_LOW);
-
-    if (_debounce(wateringLowNow, &s_wateringLowTick, LOWCURRENT_DEBOUNCE_MS))
-        liveErrors |= CURRENT_WATERING;
-    bool wateringOverNow = wateringIsActive && (currentWatering > CURRENT_WATERING_OVER);
-        if (_debounce(wateringOverNow, &s_wateringOverTick, OVERCURRENT_DEBOUNCE_MS))
-            liveErrors |= CURRENT_WATERING;
-
-
-    if (XDB401_IsStale(&pressureSensor, XDB401_STALE_TIMEOUT_MS)) {
-        //liveErrors |= ERROR_PRESSURE_SENSOR;
+                       && RelayControl_IsWateringActuallyOn()
+                       && ((now - s_wateringOnTick) > STARTUP_SETTLE_MS)
+                       && (currentWatering < settings.wateringCurrentMin);
+    if (_debounce(wateringLowNow, &s_wateringLowTick, LOWCURRENT_DEBOUNCE_MS)) {
+        live_water |= PROTO_WF_CURRENT;
     }
 
-    static uint32_t s_pumpStuckTick = 0, s_wateringStuckTick = 0;
-
-    bool pumpJustTurnedOff = (HAL_GetTick() - s_pumpOffTick) < STICKING_SETTLE_MS;
-    bool pumpStuckNow = !pupmIsActive && !pumpJustTurnedOff && (currentPump > CURRENT_PUMP_STICKING);
-    if (_debounce(pumpStuckNow, &s_pumpStuckTick, 1000u))
-        liveErrors |= STICKING;
-
-    bool wateringJustTurnedOff = (HAL_GetTick() - s_wateringOffTick) < STICKING_SETTLE_MS;
-    bool wateringStuckNow = !wateringIsActive && !wateringJustTurnedOff && (currentWatering > CURRENT_WATERING_STICKING);
-    if (_debounce(wateringStuckNow, &s_wateringStuckTick, 1000u))
-        liveErrors |= STICKING;
-
-
-    errorState |= liveErrors;
-    errorStatus = (errorState != 0);
-
-    if (errorStatus && s_wasErrorFree) {
-        //ErrorStore_Save(errorState);
+    bool wateringOverNow = wateringIsActive &&
+                           (currentWatering > settings.wateringCurrentMax);
+    if (_debounce(wateringOverNow, &s_wateringOverTick, OVERCURRENT_DEBOUNCE_MS)) {
+        live_water |= PROTO_WF_CURRENT;
     }
-    s_wasErrorFree = !errorStatus;
 
-    if (errorStatus && !RelayControl_IsWateringPriority() && RelayControl_IsWateringActive()) {
+    if (XDB401_IsStale(&pressureSensor, XDB401_STALE_TIMEOUT_MS) ||
+        !XDB401_IsDataValid(&pressureSensor)) {
+        live_pump |= PROTO_PF_PRESSURE;
+    }
+
+    bool pumpJustTurnedOff = (now - s_pumpOffTick) < STICKING_SETTLE_MS;
+    bool pumpStuckNow = !pupmIsActive && !pumpJustTurnedOff &&
+                        (currentPump > CURRENT_PUMP_STICKING);
+    if (_debounce(pumpStuckNow, &s_pumpStuckTick, 1000u)) {
+        live_pump |= PROTO_PF_STICKING;
+    }
+
+    bool wateringJustTurnedOff = (now - s_wateringOffTick) < STICKING_SETTLE_MS;
+    bool wateringStuckNow = !wateringIsActive && !wateringJustTurnedOff &&
+                            (currentWatering > CURRENT_WATERING_STICKING);
+    if (_debounce(wateringStuckNow, &s_wateringStuckTick, 1000u)) {
+        live_water |= PROTO_WF_STICKING;
+    }
+
+    pumpFaults |= live_pump;
+    wateringFaults |= live_water;
+    errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
+
+    if (wateringFaults != 0 && RelayControl_IsWateringActive()) {
         RelayControl_WateringOff();
+    }
+    if (pumpFaults != 0 && RelayControl_IsPumpActive()) {
+        RelayControl_PumpOff();
     }
 
     if (errorStatus) {
         Speaker_StartAlarm(&speaker);
+    } else {
+        Speaker_Stop(&speaker);
     }
 }
 
@@ -624,28 +774,32 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 static void I2C_BusReset(void)
 {
     GPIO_InitTypeDef gpio = {0};
-    // Переключить пины I2C в режим Output Open-Drain
+
+    /* Сначала отпускаем обе линии (ODR=1), потом переключаем в выход */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6 | GPIO_PIN_7, GPIO_PIN_SET);
+
     gpio.Mode  = GPIO_MODE_OUTPUT_OD;
     gpio.Pull  = GPIO_PULLUP;
     gpio.Speed = GPIO_SPEED_FREQ_LOW;
     gpio.Pin   = GPIO_PIN_6 | GPIO_PIN_7;
     HAL_GPIO_Init(GPIOB, &gpio);
 
-    // 9 тактов на SCL, чтобы освободить SDA
     for (int i = 0; i < 9; i++) {
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET); // SCL = 0
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
         HAL_Delay(1);
-        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);   // SCL = 1
+        HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
         HAL_Delay(1);
+        if (HAL_GPIO_ReadPin(GPIOB, GPIO_PIN_7) == GPIO_PIN_SET) break;  // датчик отпустил SDA
     }
-    // Стоп-условие: SDA = 0, SCL = 1, затем SDA = 1
+
+    /* STOP: SCL=0, SDA=0, SCL=1, SDA=1 */
+    HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_RESET);
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_RESET);
     HAL_Delay(1);
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_6, GPIO_PIN_SET);
     HAL_Delay(1);
     HAL_GPIO_WritePin(GPIOB, GPIO_PIN_7, GPIO_PIN_SET);
 
-    // Вернуть пины в режим AF_OD для I2C
     gpio.Mode      = GPIO_MODE_AF_OD;
     gpio.Alternate = GPIO_AF1_I2C1;
     HAL_GPIO_Init(GPIOB, &gpio);

@@ -11,22 +11,31 @@
 
 #define SETTINGS_MAGIC             0xDEADBEEFUL
 
-// Значения по умолчанию (бар)
+// Значения по умолчанию
 #define SETTINGS_DEFAULT_P_ON      2.0f
 #define SETTINGS_DEFAULT_P_OFF     3.5f
 #define SETTINGS_DEFAULT_PUMP_MAX_TIME_SESSION    600
+#define SETTINGS_DEFAULT_PUMP_I_MIN      2.0f
+#define SETTINGS_DEFAULT_PUMP_I_MAX      7.0f
+#define SETTINGS_DEFAULT_WATER_I_MIN     2.5f
+#define SETTINGS_DEFAULT_WATER_I_MAX     8.0f
 
 typedef struct {
     uint32_t magic;        // Признак валидности
     float    pressureOn;   // Нижний порог — включить насос
     float    pressureOff;  // Верхний порог — выключить насос
     uint32_t pumpMaxTimeSession;  // Макс. время сессии в СЕКУНДАХ
+    float    pumpCurrentMin;      // Нижняя граница тока насоса, А
+    float    pumpCurrentMax;      // Верхняя граница тока насоса, А
+    float    wateringCurrentMin;  // Нижняя граница тока полива, А
+    float    wateringCurrentMax;  // Верхняя граница тока полива, А
     uint32_t crc;          // CRC32 для проверки целостности
 } Settings;
 
 HAL_StatusTypeDef Settings_Load(Settings *s);
 HAL_StatusTypeDef Settings_Save(const Settings *s);
 void              Settings_SetDefaults(Settings *s);
+uint8_t           Settings_ValuesValid(const Settings *s);
 uint8_t           Settings_IsValid(const Settings *s);
 
 #endif /* INC_SETTINGS_H_ */

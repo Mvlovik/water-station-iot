@@ -1,0 +1,11 @@
+{
+  "recommendations": [
+    "ms-vscode.cpptools",
+    "ms-vscode.cmake-tools",
+    "marus25.cortex-debug",
+    "ms-vscode.vscode-serial-monitor",
+    "ms-vscode.hexeditor",
+    "dan-c-underwood.arm",
+    "STMicroelectronics.stm32-vscode-extension"
+  ]
+}

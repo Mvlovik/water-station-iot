@@ -56,8 +56,8 @@ void Speaker_StartAlarm(Speaker_Handle *spk)
 
 void Speaker_Stop(Speaker_Handle *spk)
 {
-    if (spk->pattern != SPEAKER_PATTERN_BEEP_ONCE)
-    	spk->pattern = SPEAKER_PATTERN_NONE;
+    spk->pattern = SPEAKER_PATTERN_NONE;
+    spk->remainingOnPhases = 0;
     _toneStop(spk);
 }
 

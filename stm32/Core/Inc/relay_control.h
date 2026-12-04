@@ -15,6 +15,18 @@
 #define BTN_WATERING_PORT   GPIOA
 #define BTN_WATERING_PIN    GPIO_PIN_8
 
+typedef enum {
+    RELAY_PRIORITY_PUMP = 0,
+    RELAY_PRIORITY_WATERING = 1
+} RelayPriority;
+
+typedef enum {
+    RELAY_PUMP_MODE_AUTO = 0,
+    RELAY_PUMP_MODE_FILL = 1,
+    RELAY_PUMP_MODE_WAIT_LOW = 2,
+    RELAY_PUMP_MODE_DISABLED = 3
+} RelayPumpMode;
+
 /* ─── Счётчик времени насоса ─────────────────────────────────────────────── */
 typedef struct {
     uint32_t totalSeconds;
@@ -31,42 +43,39 @@ void RelayControl_Init(void);
 void RelayControl_SetThresholds(float pressureOn, float pressureOff);
 
 /* ─── Автоматика насоса ресивера ─────────────────────────────────────────── */
-/* Обновляет только ЖЕЛАЕМОЕ (commanded) состояние по давлению.
- * Физическое переключение реле НЕ делает - для этого RelayControl_Tick(). */
 void RelayControl_UpdatePump(float pressureBar);
-
-/* Вызывать РАЗ ЗА ИТЕРАЦИЮ главного цикла, после RelayControl_UpdatePump()
- * и после обработки кнопок/UART-команд. Единственное место, которое реально
- * пишет в GPIO реле. Учитывает приоритет (ресивер важнее полива) и
- * минимальный интервал между переключениями (защита реле от дребезга). */
 void RelayControl_Tick(void);
 
-/* ─── Управление насосом ресивера (pump) — задаёт ТОЛЬКО желаемое состояние */
+/* ─── Режимы насоса ресивера ─────────────────────────────────────────────── */
+void RelayControl_SetPumpMode(RelayPumpMode mode, float pressureBar);
+RelayPumpMode RelayControl_GetPumpMode(void);
+
+/* ─── Управление насосом ресивера ────────────────────────────────────────── */
 void RelayControl_PumpOn(void);
 void RelayControl_PumpOff(void);
 void RelayControl_TogglePump(void);
 
-/* ─── Управление насосом полива (watering) — задаёт ТОЛЬКО желаемое состояние */
+/* ─── Управление насосом полива ──────────────────────────────────────────── */
 void RelayControl_WateringOn(void);
 void RelayControl_WateringOff(void);
 void RelayControl_ToggleWatering(void);
+
+/* ─── Приоритет ──────────────────────────────────────────────────────────── */
+void RelayControl_SetPriority(RelayPriority priority);
+RelayPriority RelayControl_GetPriority(void);
 void RelayControl_SetWateringPriority(bool priority);
-void RelayControl_ResetPriority(void);
 bool RelayControl_IsWateringPriority(void);
-/* ─── Состояние насосов ───────────м───────────────────────────────────────── */
-/* Желаемое (commanded) состояние - "хочет ли работать" */
+void RelayControl_ResetPriority(void);
+
+/* ─── Состояние насосов ──────────────────────────────────────────────────── */
 bool RelayControl_IsPumpActive(void);
 bool RelayControl_IsWateringActive(void);
-
-/* Реальное физическое состояние реле прямо сейчас (после анти-дребезга) */
 bool RelayControl_IsPumpActuallyOn(void);
 bool RelayControl_IsWateringActuallyOn(void);
 
-/* ─── Время работы — насос ресивера (pump) ───────────────────────────────── */
+/* ─── Время работы ───────────────────────────────────────────────────────── */
 uint32_t RelayControl_GetPumpTotalSeconds(void);
 uint32_t RelayControl_GetPumpSessionSeconds(void);
-
-/* ─── Время работы — насос полива (watering) ─────────────────────────────── */
 uint32_t RelayControl_GetWateringTotalSeconds(void);
 uint32_t RelayControl_GetWateringSessionSeconds(void);
 

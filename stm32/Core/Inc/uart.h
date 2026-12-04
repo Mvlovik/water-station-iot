@@ -8,42 +8,42 @@ extern "C" {
 #include "stm32f0xx_hal.h"
 #include <stdint.h>
 #include <stdbool.h>
-
-/* ===================== Кодировка байта pumpAction ===================== */
-#define PUMP_ACTION_NONE      0x00u
-#define PUMP1_ON              0x01u
-#define PUMP1_OFF              0x02u
-#define PUMP2_ON              0x04u
-#define PUMP2_OFF              0x08u
-
-/* ===================== Инициализация ===================== */
-void UART_Init(UART_HandleTypeDef *huart);
-
-/* Вызывать РАЗ ЗА ИТЕРАЦИЮ главного цикла (например, сразу после Button_Update).
- * Следит за "зависшей" передачей (обрыв линии, ESP не читает и т.п.)
- * и принудительно сбрасывает флаг занятости по таймауту, чтобы
- * UART_sendFrame() не отказывался слать кадры вечно. */
-void UART_Poll(void);
-
-/* ===================== Отправка (STM32 -> ESP8266), НЕБЛОКИРУЮЩАЯ =====================
- * Все функции ниже используют HAL_UART_Transmit_IT и возвращаются немедленно.
- * Если предыдущая передача ещё не завершилась - новый кадр просто
- * не отправляется (тихо пропускается), это ожидаемо и безопасно:
- * телеметрия шлётся каждые 20 мс, потерянный кадр не критичен. */
-
-void UART_sendTelemetry(float pressure, float current1A, float current2A, uint8_t errorState, float lastTempC, uint8_t status);
-void UART_sendEventPump(uint8_t pumpId, bool commandedState, bool actualState, uint32_t durationSec);
-void UART_sendSettings(float pressureOn, float pressureOff, uint32_t pumpMaxTimeSessionSec);
-
+#include "protocol.h"
 
 typedef enum {
     UART_CMD_NONE = 0,
-    UART_CMD_SET_PRESSURE_RANGE,
-    UART_CMD_PUMP_ACTION
+    UART_CMD_GET_CONFIG,
+    UART_CMD_SET_CONFIG,
+    UART_CMD_SET_PUMP_MODE,
+    UART_CMD_SET_WATERING,
+    UART_CMD_SET_PRIORITY,
+    UART_CMD_CLEAR_FAULTS,
+    UART_CMD_GET_STATE
 } UART_CmdType;
 
+typedef struct {
+    UART_CmdType type;
+    uint8_t      seq;
+    ProtoConfig  config;
+    uint8_t      pump_mode;
+    uint8_t      watering_on;
+    uint8_t      priority;
+    uint8_t      clear_mask;
+} UART_Command;
+
+void UART_Init(UART_HandleTypeDef *huart);
+
+/* Call once per main-loop iteration. Handles TX timeout/queue restart. */
+void UART_Poll(void);
+
 bool UART_isAvailable(void);
-UART_CmdType UART_read(float *newPressureMin, float *newPressureMax, uint8_t *pumpAction);
+bool UART_read(UART_Command *out);
+
+void UART_sendTelemetry(const ProtoTelemetry *telemetry, uint8_t seq);
+void UART_sendConfig(const ProtoConfig *config, uint8_t seq);
+void UART_sendAck(uint8_t seq, uint8_t acked_cmd, uint8_t status);
+void UART_sendEventPump(uint8_t pump_id, bool commanded_state,
+                        bool actual_state, uint32_t duration_sec);
 
 #ifdef __cplusplus
 }

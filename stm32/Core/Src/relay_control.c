@@ -21,7 +21,10 @@ static bool     s_pumpPhysicalOn      = false;
 static bool     s_wateringPhysicalOn  = false;
 static uint32_t s_pumpLastToggleMs     = 0;
 static uint32_t s_wateringLastToggleMs = 0;
-static bool s_wateringPriority = false;
+
+static RelayPriority s_priority = RELAY_PRIORITY_PUMP;
+static RelayPumpMode s_pumpMode = RELAY_PUMP_MODE_AUTO;
+static bool s_waitLowArmed = false;
 
 /* ─── Вспомогательные функции счётчика ───────────────────────────────────── */
 
@@ -58,31 +61,43 @@ static uint32_t Timer_GetTotalSeconds(const RelayTimer_Handle *t)
     return t->totalSeconds;
 }
 
-/* @brief  Прошло ли достаточно времени с последнего физического
- *         переключения этого реле (защита от дребезга/износа контактов). */
 static bool CanToggle(uint32_t lastToggleMs)
 {
     return (HAL_GetTick() - lastToggleMs) >= RELAY_MIN_INTERVAL_MS;
 }
-/* ─── Управление приоритетом ─────────────────────────────────────────────── */
+
+/* ─── Приоритет ──────────────────────────────────────────────────────────── */
+void RelayControl_SetPriority(RelayPriority priority)
+{
+    s_priority = (priority == RELAY_PRIORITY_WATERING)
+               ? RELAY_PRIORITY_WATERING
+               : RELAY_PRIORITY_PUMP;
+}
+
+RelayPriority RelayControl_GetPriority(void)
+{
+    return s_priority;
+}
+
 void RelayControl_SetWateringPriority(bool priority)
 {
-    s_wateringPriority = priority;
+    RelayControl_SetPriority(priority ? RELAY_PRIORITY_WATERING : RELAY_PRIORITY_PUMP);
 }
 
 bool RelayControl_IsWateringPriority(void)
 {
-    return s_wateringPriority;
+    return s_priority == RELAY_PRIORITY_WATERING;
 }
 
 void RelayControl_ResetPriority(void)
 {
-    s_wateringPriority = false;
+    RelayControl_SetPriority(RELAY_PRIORITY_PUMP);
     RelayControl_WateringOff();
 }
-/* ══════════════════════════════════════════════════════════════════════════════
+
+/* ══════════════════════════════════════════════════════════════════════════
  * Публичный API
- * ══════════════════════════════════════════════════════════════════════════════ */
+ * ══════════════════════════════════════════════════════════════════════════ */
 
 void RelayControl_Init(void)
 {
@@ -96,7 +111,10 @@ void RelayControl_Init(void)
     s_wateringPhysicalOn  = false;
     s_pumpLastToggleMs     = 0;
     s_wateringLastToggleMs = 0;
-    s_wateringPriority = false;
+
+    s_priority = RELAY_PRIORITY_PUMP;
+    s_pumpMode = RELAY_PUMP_MODE_AUTO;
+    s_waitLowArmed = false;
 }
 
 void RelayControl_SetThresholds(float pressureOn, float pressureOff)
@@ -105,21 +123,84 @@ void RelayControl_SetThresholds(float pressureOn, float pressureOff)
     s_pressureOff = pressureOff;
 }
 
-/* ─── Автоматика насоса ресивера: только ЖЕЛАЕМОЕ состояние, без GPIO ────── */
-void RelayControl_UpdatePump(float pressureBar)
+void RelayControl_SetPumpMode(RelayPumpMode mode, float pressureBar)
 {
-    if (!s_pumpTimer.isActive && pressureBar <= s_pressureOn)
-    {
-        Timer_Start(&s_pumpTimer);
-        UART_sendEventPump(PUMP_ID_RECEIVER, true, s_pumpPhysicalOn, 0);
-    }
-    else if (s_pumpTimer.isActive && pressureBar >= s_pressureOff)
-    {
-        uint32_t duration = Timer_Stop(&s_pumpTimer);
-        UART_sendEventPump(PUMP_ID_RECEIVER, false, s_pumpPhysicalOn, duration);
+    s_pumpMode = mode;
+    s_waitLowArmed = false;
+
+    switch (mode) {
+    case RELAY_PUMP_MODE_AUTO:
+        if (!s_pumpTimer.isActive && pressureBar <= s_pressureOn) {
+            Timer_Start(&s_pumpTimer);
+        } else if (s_pumpTimer.isActive && pressureBar >= s_pressureOff) {
+            Timer_Stop(&s_pumpTimer);
+        }
+        break;
+
+    case RELAY_PUMP_MODE_FILL:
+        if (pressureBar >= s_pressureOff) {
+            if (s_pumpTimer.isActive) Timer_Stop(&s_pumpTimer);
+            s_pumpMode = RELAY_PUMP_MODE_AUTO;
+        } else if (!s_pumpTimer.isActive) {
+            Timer_Start(&s_pumpTimer);
+        }
+        break;
+
+    case RELAY_PUMP_MODE_WAIT_LOW:
+        if (s_pumpTimer.isActive) Timer_Stop(&s_pumpTimer);
+        s_waitLowArmed = (pressureBar > s_pressureOn);
+        break;
+
+    case RELAY_PUMP_MODE_DISABLED:
+    default:
+        s_pumpMode = RELAY_PUMP_MODE_DISABLED;
+        if (s_pumpTimer.isActive) Timer_Stop(&s_pumpTimer);
+        break;
     }
 }
 
+RelayPumpMode RelayControl_GetPumpMode(void)
+{
+    return s_pumpMode;
+}
+
+void RelayControl_UpdatePump(float pressureBar)
+{
+    switch (s_pumpMode) {
+    case RELAY_PUMP_MODE_DISABLED:
+        if (s_pumpTimer.isActive) Timer_Stop(&s_pumpTimer);
+        break;
+
+    case RELAY_PUMP_MODE_WAIT_LOW:
+        if (pressureBar > s_pressureOn) {
+            s_waitLowArmed = true;
+        }
+        if (s_waitLowArmed && pressureBar <= s_pressureOn) {
+            s_pumpMode = RELAY_PUMP_MODE_AUTO;
+            s_waitLowArmed = false;
+            Timer_Start(&s_pumpTimer);
+        }
+        break;
+
+    case RELAY_PUMP_MODE_FILL:
+        if (pressureBar >= s_pressureOff) {
+            if (s_pumpTimer.isActive) Timer_Stop(&s_pumpTimer);
+            s_pumpMode = RELAY_PUMP_MODE_AUTO;
+        } else if (!s_pumpTimer.isActive) {
+            Timer_Start(&s_pumpTimer);
+        }
+        break;
+
+    case RELAY_PUMP_MODE_AUTO:
+    default:
+        if (!s_pumpTimer.isActive && pressureBar <= s_pressureOn) {
+            Timer_Start(&s_pumpTimer);
+        } else if (s_pumpTimer.isActive && pressureBar >= s_pressureOff) {
+            Timer_Stop(&s_pumpTimer);
+        }
+        break;
+    }
+}
 
 void RelayControl_Tick(void)
 {
@@ -129,15 +210,12 @@ void RelayControl_Tick(void)
     bool pumpDesiredPhysical;
     bool wateringDesiredPhysical;
 
-    if (s_wateringPriority)
-    {
+    if (s_priority == RELAY_PRIORITY_WATERING) {
         wateringDesiredPhysical = wateringWanted;
 
         bool wateringBlocksPump = wateringWanted || s_wateringPhysicalOn;
         pumpDesiredPhysical = pumpWanted && !wateringBlocksPump;
-    }
-    else
-    {
+    } else {
         pumpDesiredPhysical = pumpWanted;
 
         bool pumpBlocksWatering = pumpWanted || s_pumpPhysicalOn;
@@ -145,18 +223,17 @@ void RelayControl_Tick(void)
     }
 
     /* Насос ресивера */
-    if (pumpDesiredPhysical != s_pumpPhysicalOn && CanToggle(s_pumpLastToggleMs))
-    {
+    if (pumpDesiredPhysical != s_pumpPhysicalOn && CanToggle(s_pumpLastToggleMs)) {
         s_pumpPhysicalOn = pumpDesiredPhysical;
         HAL_GPIO_WritePin(RELAY_PUMP_PORT, RELAY_PUMP_PIN,
                            pumpDesiredPhysical ? GPIO_PIN_SET : GPIO_PIN_RESET);
         s_pumpLastToggleMs = HAL_GetTick();
-        UART_sendEventPump(PUMP_ID_RECEIVER, pumpWanted, s_pumpPhysicalOn, 0);
+        UART_sendEventPump(PUMP_ID_RECEIVER, pumpWanted, s_pumpPhysicalOn,
+                            Timer_GetSessionSeconds(&s_pumpTimer));
     }
 
     /* Насос полива */
-    if (wateringDesiredPhysical != s_wateringPhysicalOn && CanToggle(s_wateringLastToggleMs))
-    {
+    if (wateringDesiredPhysical != s_wateringPhysicalOn && CanToggle(s_wateringLastToggleMs)) {
         s_wateringPhysicalOn = wateringDesiredPhysical;
         HAL_GPIO_WritePin(RELAY_WATERING_PORT, RELAY_WATERING_PIN,
                            wateringDesiredPhysical ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -165,42 +242,46 @@ void RelayControl_Tick(void)
                             Timer_GetSessionSeconds(&s_wateringTimer));
     }
 }
-/* ─── Управление насосом ресивера: только ЖЕЛАЕМОЕ состояние ─────────────── */
+
+/* ─── Управление насосом ресивера ────────────────────────────────────────── */
 void RelayControl_PumpOn(void)
 {
-    if (s_pumpTimer.isActive) return;
-    Timer_Start(&s_pumpTimer);
-    UART_sendEventPump(PUMP_ID_RECEIVER, true, s_pumpPhysicalOn, 0);
+    s_pumpMode = RELAY_PUMP_MODE_FILL;
+    s_waitLowArmed = false;
+    if (!s_pumpTimer.isActive) {
+        Timer_Start(&s_pumpTimer);
+    }
 }
 
 void RelayControl_PumpOff(void)
 {
-    if (!s_pumpTimer.isActive) return;
-    uint32_t duration = Timer_Stop(&s_pumpTimer);
-    UART_sendEventPump(PUMP_ID_RECEIVER, false, s_pumpPhysicalOn, duration);
+    s_pumpMode = RELAY_PUMP_MODE_DISABLED;
+    s_waitLowArmed = false;
+    if (s_pumpTimer.isActive) {
+        Timer_Stop(&s_pumpTimer);
+    }
 }
 
 void RelayControl_TogglePump(void)
 {
-    if (s_pumpTimer.isActive)
+    if (s_pumpTimer.isActive) {
         RelayControl_PumpOff();
-    else
+    } else {
         RelayControl_PumpOn();
+    }
 }
 
-/* ─── Управление насосом полива: только ЖЕЛАЕМОЕ состояние ───────────────── */
+/* ─── Управление насосом полива ──────────────────────────────────────────── */
 void RelayControl_WateringOn(void)
 {
     if (s_wateringTimer.isActive) return;
     Timer_Start(&s_wateringTimer);
-    UART_sendEventPump(PUMP_ID_WATERING, true, s_wateringPhysicalOn, 0);
 }
 
 void RelayControl_WateringOff(void)
 {
     if (!s_wateringTimer.isActive) return;
-    uint32_t duration = Timer_Stop(&s_wateringTimer);
-    UART_sendEventPump(PUMP_ID_WATERING, false, s_wateringPhysicalOn, duration);
+    Timer_Stop(&s_wateringTimer);
 }
 
 void RelayControl_ToggleWatering(void)
@@ -218,11 +299,10 @@ bool RelayControl_IsWateringActive(void) { return s_wateringTimer.isActive; }
 bool RelayControl_IsPumpActuallyOn(void)     { return s_pumpPhysicalOn; }
 bool RelayControl_IsWateringActuallyOn(void) { return s_wateringPhysicalOn; }
 
-/* ─── Время работы насоса ресивера ───────────────────────────────────────── */
+/* ─── Время работы ───────────────────────────────────────────────────────── */
 uint32_t RelayControl_GetPumpTotalSeconds(void)   { return Timer_GetTotalSeconds(&s_pumpTimer); }
 uint32_t RelayControl_GetPumpSessionSeconds(void) { return Timer_GetSessionSeconds(&s_pumpTimer); }
 
-/* ─── Время работы насоса полива ─────────────────────────────────────────── */
 uint32_t RelayControl_GetWateringTotalSeconds(void)   { return Timer_GetTotalSeconds(&s_wateringTimer); }
 uint32_t RelayControl_GetWateringSessionSeconds(void) { return Timer_GetSessionSeconds(&s_wateringTimer); }
 

@@ -1,344 +1,369 @@
 #include "uart.h"
 #include <string.h>
 
-/* ===================== Константы протокола ===================== */
+#define UART_TX_QUEUE_SIZE   4u
+#define UART_RX_QUEUE_SIZE   4u
+#define UART_TX_STUCK_MS     200u
 
-#define UART_SOF            0xAAu
-#define UART_MAX_PAYLOAD    14u
+/* ------------------------------------------------------------------------- */
+/* CRC8 (Dallas/Maxim, poly 0x31)                                            */
+/* ------------------------------------------------------------------------- */
 
-#define CMD_TELEMETRY            0x01u
-#define CMD_EVENT_PUMP           0x02u
-#define CMD_SETTINGS              0x03u
-
-#define CMD_PUMP_ACTION           0x10u
-#define CMD_SET_PRESSURE_RANGE    0x11u
-
-/* Если TX "висит" дольше этого - считаем линию оборванной и сбрасываем busy,
- * чтобы отправка не блокировалась навсегда. */
-#define UART_TX_STUCK_TIMEOUT_MS  200u
-#define UART_EVENT_QUEUE_SIZE 4u
-
-/* ===================== Внутреннее состояние ===================== */
-
-static UART_HandleTypeDef *s_huart = NULL;
-static uint8_t s_rxByte = 0;
-
-/* --- TX (неблокирующая, по прерываниям) --- */
-static uint8_t          s_txBuf[3 + UART_MAX_PAYLOAD + 1];
-static volatile bool     s_txBusy      = false;
-static volatile uint32_t s_txStartTick = 0;
-
-/* --- RX парсер --- */
-typedef enum {
-    PARSE_WAIT_SOF,
-    PARSE_WAIT_LEN,
-    PARSE_WAIT_CMD,
-    PARSE_WAIT_PAYLOAD,
-    PARSE_WAIT_CRC
-} ParseState;
-
-typedef struct {
-    ParseState state;
-    uint8_t    len;
-    uint8_t    cmd;
-    uint8_t    payload[UART_MAX_PAYLOAD];
-    uint8_t    payloadIdx;
-} FrameParser;
-
-
-static FrameParser s_parser = { PARSE_WAIT_SOF, 0, 0, {0}, 0 };
-
-typedef struct {
-    volatile bool     pendingPressureRange;
-    volatile uint16_t pressureMin_centi;
-    volatile uint16_t pressureMax_centi;
-
-    volatile bool    pendingPumpAction;
-    volatile uint8_t pumpAction;
-} UART_RxState;
-
-static volatile UART_RxState s_rxState = {0};
-
-/* ===================== CRC8 (Dallas/Maxim, poly 0x31) ===================== */
-
-static uint8_t Crc8_Update(uint8_t crc, uint8_t data)
+static uint8_t crc8_update(uint8_t crc, uint8_t data)
 {
     crc ^= data;
-    for (uint8_t i = 0; i < 8; i++)
-        crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x31) : (uint8_t)(crc << 1);
+    for (uint8_t i = 0; i < 8; i++) {
+        crc = (crc & 0x80u) ? (uint8_t)((crc << 1) ^ 0x31u)
+                            : (uint8_t)(crc << 1);
+    }
     return crc;
 }
 
-static uint8_t Crc8_Calc(uint8_t cmd, uint8_t len, const uint8_t *payload)
+static uint8_t crc8_calc(uint8_t ver, uint8_t len, uint8_t seq,
+                         uint8_t cmd, const uint8_t *payload)
 {
     uint8_t crc = 0;
-    crc = Crc8_Update(crc, len);
-    crc = Crc8_Update(crc, cmd);
-    for (uint8_t i = 0; i < len; i++)
-        crc = Crc8_Update(crc, payload[i]);
+    crc = crc8_update(crc, ver);
+    crc = crc8_update(crc, len);
+    crc = crc8_update(crc, seq);
+    crc = crc8_update(crc, cmd);
+    for (uint8_t i = 0; i < len; i++) {
+        crc = crc8_update(crc, payload[i]);
+    }
     return crc;
 }
 
+/* ------------------------------------------------------------------------- */
+/* TX queue                                                                  */
+/* ------------------------------------------------------------------------- */
 
-static void UART_sendFrame(uint8_t cmd, const uint8_t *payload, uint8_t len)
+static UART_HandleTypeDef *s_huart = NULL;
+static uint8_t s_rx_byte = 0;
+
+static uint8_t  s_tx_buf[UART_TX_QUEUE_SIZE][PROTO_MAX_FRAME];
+static uint8_t  s_tx_len[UART_TX_QUEUE_SIZE];
+static uint8_t  s_tx_head = 0;
+static uint8_t  s_tx_tail = 0;
+static uint8_t  s_tx_count = 0;
+static volatile bool     s_tx_busy = false;
+static volatile uint32_t s_tx_start_tick = 0;
+
+static void tx_start_next(void)
 {
-    if (len > UART_MAX_PAYLOAD) return;
+    if (s_tx_busy || s_tx_count == 0 || s_huart == NULL) {
+        return;
+    }
 
-    /* Предыдущая передача ещё не завершилась - тихо пропускаем этот кадр.
-     * НЕ ждём и не блокируем главный цикл. */
-    if (s_txBusy) return;
+    s_tx_busy = true;
+    s_tx_start_tick = HAL_GetTick();
 
+    if (HAL_UART_Transmit_IT(s_huart, s_tx_buf[s_tx_tail], s_tx_len[s_tx_tail]) != HAL_OK) {
+        s_tx_busy = false;
+    }
+}
+
+static bool tx_enqueue(const uint8_t *frame, uint8_t len)
+{
+    if (len > PROTO_MAX_FRAME || s_tx_count >= UART_TX_QUEUE_SIZE) {
+        return false;
+    }
+
+    memcpy(s_tx_buf[s_tx_head], frame, len);
+    s_tx_len[s_tx_head] = len;
+    s_tx_head = (uint8_t)((s_tx_head + 1u) % UART_TX_QUEUE_SIZE);
+    s_tx_count++;
+
+    tx_start_next();
+    return true;
+}
+
+static void send_frame(uint8_t cmd, const uint8_t *payload, uint8_t len, uint8_t seq)
+{
+    if (len > PROTO_MAX_PAYLOAD) {
+        return;
+    }
+
+    uint8_t frame[PROTO_MAX_FRAME];
     uint8_t idx = 0;
-    s_txBuf[idx++] = UART_SOF;
-    s_txBuf[idx++] = len;
-    s_txBuf[idx++] = cmd;
-    for (uint8_t i = 0; i < len; i++)
-        s_txBuf[idx++] = payload[i];
-    s_txBuf[idx++] = Crc8_Calc(cmd, len, payload);
 
-    s_txBusy      = true;
-    s_txStartTick = HAL_GetTick();
+    frame[idx++] = PROTO_SOF;
+    frame[idx++] = PROTO_VERSION;
+    frame[idx++] = len;
+    frame[idx++] = seq;
+    frame[idx++] = cmd;
 
-    if (HAL_UART_Transmit_IT(s_huart, s_txBuf, idx) != HAL_OK) {
-        s_txBusy = false; /* не удалось поставить в очередь - освобождаем сразу */
+    if (len > 0 && payload != NULL) {
+        memcpy(&frame[idx], payload, len);
+        idx = (uint8_t)(idx + len);
     }
+
+    frame[idx++] = crc8_calc(PROTO_VERSION, len, seq, cmd, payload);
+    (void)tx_enqueue(frame, idx);
 }
 
-/* ===================== Разбор принятой команды ===================== */
+/* ------------------------------------------------------------------------- */
+/* RX parser                                                                 */
+/* ------------------------------------------------------------------------- */
 
-static void UART_Dispatch(uint8_t cmd, const uint8_t *payload, uint8_t len)
+typedef enum {
+    RX_WAIT_SOF = 0,
+    RX_WAIT_VER,
+    RX_WAIT_LEN,
+    RX_WAIT_SEQ,
+    RX_WAIT_CMD,
+    RX_WAIT_PAYLOAD,
+    RX_WAIT_CRC
+} RxState;
+
+static RxState  s_rx_state = RX_WAIT_SOF;
+static uint8_t  s_rx_ver;
+static uint8_t  s_rx_len;
+static uint8_t  s_rx_seq;
+static uint8_t  s_rx_cmd;
+static uint8_t  s_rx_idx;
+static uint8_t  s_rx_payload[PROTO_MAX_PAYLOAD];
+
+static UART_Command s_rx_queue[UART_RX_QUEUE_SIZE];
+static uint8_t s_rx_head = 0;
+static uint8_t s_rx_tail = 0;
+static uint8_t s_rx_count = 0;
+
+static void rx_queue_push(const UART_Command *cmd)
 {
+    if (s_rx_count >= UART_RX_QUEUE_SIZE) {
+        /* Main loop is not keeping up. Drop the oldest command. */
+        s_rx_tail = (uint8_t)((s_rx_tail + 1u) % UART_RX_QUEUE_SIZE);
+        s_rx_count--;
+    }
+
+    s_rx_queue[s_rx_head] = *cmd;
+    s_rx_head = (uint8_t)((s_rx_head + 1u) % UART_RX_QUEUE_SIZE);
+    s_rx_count++;
+}
+
+static void rx_dispatch(uint8_t cmd, uint8_t len, uint8_t seq)
+{
+    UART_Command out;
+    memset(&out, 0, sizeof(out));
+    out.seq = seq;
+
     switch (cmd) {
-
-    case CMD_SET_PRESSURE_RANGE:
-        if (len == 4) {
-            uint16_t mn = (uint16_t)payload[0] | ((uint16_t)payload[1] << 8);
-            uint16_t mx = (uint16_t)payload[2] | ((uint16_t)payload[3] << 8);
-            s_rxState.pressureMin_centi = mn;
-            s_rxState.pressureMax_centi = mx;
-            s_rxState.pendingPressureRange = true;
-        }
+    case PROTO_CMD_GET_CONFIG:
+        if (len != 0) return;
+        out.type = UART_CMD_GET_CONFIG;
         break;
 
-    case CMD_PUMP_ACTION:
-        if (len == 1) {
-            s_rxState.pumpAction = payload[0];
-            s_rxState.pendingPumpAction = true;
-        }
+    case PROTO_CMD_SET_CONFIG:
+        if (len != sizeof(ProtoConfig)) return;
+        out.type = UART_CMD_SET_CONFIG;
+        memcpy(&out.config, s_rx_payload, sizeof(ProtoConfig));
+        break;
+
+    case PROTO_CMD_SET_PUMP_MODE:
+        if (len != 1) return;
+        out.type = UART_CMD_SET_PUMP_MODE;
+        out.pump_mode = s_rx_payload[0];
+        break;
+
+    case PROTO_CMD_SET_WATERING:
+        if (len != 1) return;
+        out.type = UART_CMD_SET_WATERING;
+        out.watering_on = s_rx_payload[0];
+        break;
+
+    case PROTO_CMD_SET_PRIORITY:
+        if (len != 1) return;
+        out.type = UART_CMD_SET_PRIORITY;
+        out.priority = s_rx_payload[0];
+        break;
+
+    case PROTO_CMD_CLEAR_FAULTS:
+        if (len != 1) return;
+        out.type = UART_CMD_CLEAR_FAULTS;
+        out.clear_mask = s_rx_payload[0];
+        break;
+
+    case PROTO_CMD_GET_STATE:
+        if (len != 0) return;
+        out.type = UART_CMD_GET_STATE;
         break;
 
     default:
-        break;
+        return;
     }
+
+    rx_queue_push(&out);
 }
 
-/* ===================== Конечный автомат парсера ===================== */
-
-static void UART_ParserFeed(uint8_t byte)
+static void rx_reset(void)
 {
-    switch (s_parser.state) {
+    s_rx_state = RX_WAIT_SOF;
+    s_rx_ver = 0;
+    s_rx_len = 0;
+    s_rx_seq = 0;
+    s_rx_cmd = 0;
+    s_rx_idx = 0;
+}
 
-    case PARSE_WAIT_SOF:
-        if (byte == UART_SOF) s_parser.state = PARSE_WAIT_LEN;
+static void rx_feed(uint8_t byte)
+{
+    switch (s_rx_state) {
+    case RX_WAIT_SOF:
+        if (byte == PROTO_SOF) s_rx_state = RX_WAIT_VER;
         break;
 
-    case PARSE_WAIT_LEN:
-        if (byte > UART_MAX_PAYLOAD) {
-            s_parser.state = PARSE_WAIT_SOF;
-            break;
+    case RX_WAIT_VER:
+        if (byte != PROTO_VERSION) { rx_reset(); break; }
+        s_rx_ver = byte;
+        s_rx_state = RX_WAIT_LEN;
+        break;
+
+    case RX_WAIT_LEN:
+        if (byte > PROTO_MAX_PAYLOAD) { rx_reset(); break; }
+        s_rx_len = byte;
+        s_rx_state = RX_WAIT_SEQ;
+        break;
+
+    case RX_WAIT_SEQ:
+        s_rx_seq = byte;
+        s_rx_state = RX_WAIT_CMD;
+        break;
+
+    case RX_WAIT_CMD:
+        s_rx_cmd = byte;
+        s_rx_idx = 0;
+        s_rx_state = (s_rx_len == 0) ? RX_WAIT_CRC : RX_WAIT_PAYLOAD;
+        break;
+
+    case RX_WAIT_PAYLOAD:
+        s_rx_payload[s_rx_idx++] = byte;
+        if (s_rx_idx >= s_rx_len) s_rx_state = RX_WAIT_CRC;
+        break;
+
+    case RX_WAIT_CRC:
+        if (crc8_calc(s_rx_ver, s_rx_len, s_rx_seq, s_rx_cmd, s_rx_payload) == byte) {
+            rx_dispatch(s_rx_cmd, s_rx_len, s_rx_seq);
         }
-        s_parser.len = byte;
-        s_parser.payloadIdx = 0;
-        s_parser.state = PARSE_WAIT_CMD;
-        break;
-
-    case PARSE_WAIT_CMD:
-        s_parser.cmd = byte;
-        s_parser.state = (s_parser.len == 0) ? PARSE_WAIT_CRC : PARSE_WAIT_PAYLOAD;
-        break;
-
-    case PARSE_WAIT_PAYLOAD:
-        s_parser.payload[s_parser.payloadIdx++] = byte;
-        if (s_parser.payloadIdx >= s_parser.len)
-            s_parser.state = PARSE_WAIT_CRC;
-        break;
-
-    case PARSE_WAIT_CRC:
-        if (Crc8_Calc(s_parser.cmd, s_parser.len, s_parser.payload) == byte) {
-            UART_Dispatch(s_parser.cmd, s_parser.payload, s_parser.len);
-        }
-        s_parser.state = PARSE_WAIT_SOF;
+        rx_reset();
         break;
 
     default:
-        s_parser.state = PARSE_WAIT_SOF;
+        rx_reset();
         break;
     }
 }
 
-/* ===================== HAL callbacks ===================== */
+/* ------------------------------------------------------------------------- */
+/* HAL callbacks                                                             */
+/* ------------------------------------------------------------------------- */
 
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (s_huart != NULL && huart->Instance == s_huart->Instance) {
-        UART_ParserFeed(s_rxByte);
-        HAL_UART_Receive_IT(s_huart, &s_rxByte, 1);
+        rx_feed(s_rx_byte);
+        HAL_UART_Receive_IT(s_huart, &s_rx_byte, 1);
     }
 }
 
 void HAL_UART_TxCpltCallback(UART_HandleTypeDef *huart)
 {
     if (s_huart != NULL && huart->Instance == s_huart->Instance) {
-        s_txBusy = false;
+        s_tx_busy = false;
+        if (s_tx_count > 0) {
+            s_tx_tail = (uint8_t)((s_tx_tail + 1u) % UART_TX_QUEUE_SIZE);
+            s_tx_count--;
+        }
+        tx_start_next();
     }
 }
 
 void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
 {
     if (s_huart != NULL && huart->Instance == s_huart->Instance) {
-        s_parser.state = PARSE_WAIT_SOF;
-        s_txBusy = false;
+        rx_reset();
+        s_tx_busy = false;
         __HAL_UART_CLEAR_PEFLAG(s_huart);
         __HAL_UART_CLEAR_FEFLAG(s_huart);
         __HAL_UART_CLEAR_NEFLAG(s_huart);
         __HAL_UART_CLEAR_OREFLAG(s_huart);
-        HAL_UART_Receive_IT(s_huart, &s_rxByte, 1);
+        HAL_UART_Receive_IT(s_huart, &s_rx_byte, 1);
     }
 }
 
-/* ===================== Публичное API ===================== */
+/* ------------------------------------------------------------------------- */
+/* Public API                                                                */
+/* ------------------------------------------------------------------------- */
 
 void UART_Init(UART_HandleTypeDef *huart)
 {
     s_huart = huart;
-    s_parser.state = PARSE_WAIT_SOF;
-    s_txBusy = false;
-    memset((void *)&s_rxState, 0, sizeof(s_rxState));
-    HAL_UART_Receive_IT(s_huart, &s_rxByte, 1);
+    rx_reset();
+    s_tx_head = s_tx_tail = s_tx_count = 0;
+    s_tx_busy = false;
+    s_rx_head = s_rx_tail = s_rx_count = 0;
+
+    HAL_UART_Receive_IT(s_huart, &s_rx_byte, 1);
 }
 
 void UART_Poll(void)
 {
-    if (s_txBusy && (HAL_GetTick() - s_txStartTick > UART_TX_STUCK_TIMEOUT_MS)) {
-        /* Обрыв линии / ESP не читает - принудительно освобождаем TX,
-         * чтобы UART_sendFrame() не отказывался слать кадры вечно. */
-        s_txBusy = false;
+    if (s_tx_busy && (HAL_GetTick() - s_tx_start_tick) > UART_TX_STUCK_MS) {
+        s_tx_busy = false;
     }
-}
-void UART_sendTelemetry(float pressure, float current1A, float current2A,
-                        uint8_t errorState, float lastTempC, uint8_t aroundStatus)
-{
-    uint16_t pressure_centi =
-        (uint16_t)(pressure * 100.0f + 0.5f);
 
-    int16_t current1_mA =
-        (int16_t)(current1A * 1000.0f +
-                  (current1A >= 0.0f ? 0.5f : -0.5f));
-
-    int16_t current2_mA =
-        (int16_t)(current2A * 1000.0f +
-                  (current2A >= 0.0f ? 0.5f : -0.5f));
-
-    int16_t temp_centi =
-        (int16_t)(lastTempC * 100.0f +
-                  (lastTempC >= 0.0f ? 0.5f : -0.5f));
-
-    uint32_t tick = HAL_GetTick();
-
-    uint8_t buf[14];
-
-    // Pressure, 0.01 единицы
-    buf[0] = (uint8_t)(pressure_centi & 0xFF);
-    buf[1] = (uint8_t)(pressure_centi >> 8);
-
-    // Current 1, mA
-    buf[2] = (uint8_t)((uint16_t)current1_mA & 0xFF);
-    buf[3] = (uint8_t)((uint16_t)current1_mA >> 8);
-
-    // Current 2, mA
-    buf[4] = (uint8_t)((uint16_t)current2_mA & 0xFF);
-    buf[5] = (uint8_t)((uint16_t)current2_mA >> 8);
-
-    // Error state
-    buf[6] = errorState;
-
-    // Temperature, 0.01 °C
-    buf[7] = (uint8_t)((uint16_t)temp_centi & 0xFF);
-    buf[8] = (uint8_t)((uint16_t)temp_centi >> 8);
-
-    // Around status
-    buf[9] = aroundStatus;
-
-    // HAL_GetTick(), milliseconds
-    buf[10] = (uint8_t)(tick & 0xFF);
-    buf[11] = (uint8_t)((tick >> 8) & 0xFF);
-    buf[12] = (uint8_t)((tick >> 16) & 0xFF);
-    buf[13] = (uint8_t)((tick >> 24) & 0xFF);
-
-    UART_sendFrame(CMD_TELEMETRY, buf, sizeof(buf));
-}
-
-void UART_sendEventPump(uint8_t pumpId, bool commandedState, bool actualState, uint32_t durationSec)
-{
-    uint8_t buf[7];
-    buf[0] = pumpId;
-    buf[1] = commandedState ? 1u : 0u;
-    buf[2] = actualState ? 1u : 0u;
-    buf[3] = (uint8_t)(durationSec & 0xFF);
-    buf[4] = (uint8_t)((durationSec >> 8) & 0xFF);
-    buf[5] = (uint8_t)((durationSec >> 16) & 0xFF);
-    buf[6] = (uint8_t)((durationSec >> 24) & 0xFF);
-
-    UART_sendFrame(CMD_EVENT_PUMP, buf, sizeof(buf));
-}
-
-void UART_sendSettings(float pressureOn, float pressureOff, uint32_t pumpMaxTimeSessionSec)
-{
-    uint16_t pOn_centi  = (uint16_t)(pressureOn  * 100.0f + 0.5f);
-    uint16_t pOff_centi = (uint16_t)(pressureOff * 100.0f + 0.5f);
-
-    uint8_t buf[8];
-    buf[0] = (uint8_t)(pOn_centi & 0xFF);
-    buf[1] = (uint8_t)(pOn_centi >> 8);
-    buf[2] = (uint8_t)(pOff_centi & 0xFF);
-    buf[3] = (uint8_t)(pOff_centi >> 8);
-    buf[4] = (uint8_t)(pumpMaxTimeSessionSec & 0xFF);
-    buf[5] = (uint8_t)((pumpMaxTimeSessionSec >> 8) & 0xFF);
-    buf[6] = (uint8_t)((pumpMaxTimeSessionSec >> 16) & 0xFF);
-    buf[7] = (uint8_t)((pumpMaxTimeSessionSec >> 24) & 0xFF);
-
-    UART_sendFrame(CMD_SETTINGS, buf, sizeof(buf));
+    if (!s_tx_busy) {
+        tx_start_next();
+    }
 }
 
 bool UART_isAvailable(void)
 {
-    return s_rxState.pendingPressureRange || s_rxState.pendingPumpAction;
+    return s_rx_count > 0;
 }
 
-UART_CmdType UART_read(float *newPressureMin, float *newPressureMax, uint8_t *pumpAction)
+bool UART_read(UART_Command *out)
 {
-    __disable_irq();
-
-    if (s_rxState.pendingPressureRange) {
-        uint16_t mn = s_rxState.pressureMin_centi;
-        uint16_t mx = s_rxState.pressureMax_centi;
-        s_rxState.pendingPressureRange = false;
-        __enable_irq();
-
-        if (newPressureMin) *newPressureMin = (float)mn / 100.0f;
-        if (newPressureMax) *newPressureMax = (float)mx / 100.0f;
-        return UART_CMD_SET_PRESSURE_RANGE;
+    if (s_rx_count == 0) {
+        return false;
     }
 
-    if (s_rxState.pendingPumpAction) {
-        uint8_t act = s_rxState.pumpAction;
-        s_rxState.pendingPumpAction = false;
-        __enable_irq();
+    *out = s_rx_queue[s_rx_tail];
+    s_rx_tail = (uint8_t)((s_rx_tail + 1u) % UART_RX_QUEUE_SIZE);
+    s_rx_count--;
+    return true;
+}
 
-        if (pumpAction) *pumpAction = act;
-        return UART_CMD_PUMP_ACTION;
-    }
+void UART_sendTelemetry(const ProtoTelemetry *telemetry, uint8_t seq)
+{
+    if (telemetry == NULL) return;
+    send_frame(PROTO_CMD_TELEMETRY, (const uint8_t *)telemetry,
+               (uint8_t)sizeof(ProtoTelemetry), seq);
+}
 
-    __enable_irq();
-    return UART_CMD_NONE;
+void UART_sendConfig(const ProtoConfig *config, uint8_t seq)
+{
+    if (config == NULL) return;
+    send_frame(PROTO_CMD_CONFIG, (const uint8_t *)config,
+               (uint8_t)sizeof(ProtoConfig), seq);
+}
+
+void UART_sendAck(uint8_t seq, uint8_t acked_cmd, uint8_t status)
+{
+    ProtoAck ack;
+    ack.acked_cmd = acked_cmd;
+    ack.status = status;
+    send_frame(PROTO_CMD_ACK, (const uint8_t *)&ack,
+               (uint8_t)sizeof(ProtoAck), seq);
+}
+
+void UART_sendEventPump(uint8_t pump_id, bool commanded_state,
+                        bool actual_state, uint32_t duration_sec)
+{
+    ProtoEvent ev;
+    ev.pump_id = pump_id;
+    ev.commanded = commanded_state ? 1u : 0u;
+    ev.actual = actual_state ? 1u : 0u;
+    ev.duration_s = duration_sec;
+    send_frame(PROTO_CMD_EVENT, (const uint8_t *)&ev,
+               (uint8_t)sizeof(ProtoEvent), 0);
 }

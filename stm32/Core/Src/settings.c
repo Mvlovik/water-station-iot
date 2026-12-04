@@ -1,5 +1,5 @@
 #include "settings.h"
-#include "uart.h"
+#include <stddef.h>
 #include <string.h>
 
 // ----------------------------------------------------------------
@@ -19,7 +19,6 @@ static uint32_t _crc32(const uint8_t *data, uint32_t len)
 
 static uint32_t _calcCrc(const Settings *s)
 {
-    // Считаем CRC по всем полям кроме самого crc
     return _crc32((const uint8_t *)s, offsetof(Settings, crc));
 }
 
@@ -28,49 +27,83 @@ static uint32_t _calcCrc(const Settings *s)
 // ----------------------------------------------------------------
 void Settings_SetDefaults(Settings *s)
 {
+    memset(s, 0, sizeof(*s));
     s->magic       = SETTINGS_MAGIC;
     s->pressureOn  = SETTINGS_DEFAULT_P_ON;
     s->pressureOff = SETTINGS_DEFAULT_P_OFF;
     s->pumpMaxTimeSession = SETTINGS_DEFAULT_PUMP_MAX_TIME_SESSION;
-    s->crc         = _calcCrc(s);
+    s->pumpCurrentMin = SETTINGS_DEFAULT_PUMP_I_MIN;
+    s->pumpCurrentMax = SETTINGS_DEFAULT_PUMP_I_MAX;
+    s->wateringCurrentMin = SETTINGS_DEFAULT_WATER_I_MIN;
+    s->wateringCurrentMax = SETTINGS_DEFAULT_WATER_I_MAX;
+    s->crc = _calcCrc(s);
+}
+
+uint8_t Settings_ValuesValid(const Settings *s)
+{
+    if (s->pressureOn  <= 0.0f)      return 0;
+    if (s->pressureOff <= 0.0f)      return 0;
+    if (s->pumpMaxTimeSession == 0)  return 0;
+    if (s->pressureOn  >= s->pressureOff) return 0;
+
+    if (s->pressureOn > 10.0f) return 0;
+    if (s->pressureOff > 15.0f) return 0;
+    if (s->pumpMaxTimeSession > 86400U) return 0;
+
+    if (s->pumpCurrentMin < 0.0f) return 0;
+    if (s->pumpCurrentMax <= s->pumpCurrentMin) return 0;
+    if (s->pumpCurrentMax > 30.0f) return 0;
+
+    if (s->wateringCurrentMin < 0.0f) return 0;
+    if (s->wateringCurrentMax <= s->wateringCurrentMin) return 0;
+    if (s->wateringCurrentMax > 30.0f) return 0;
+
+    return 1;
 }
 
 uint8_t Settings_IsValid(const Settings *s)
 {
     if (s->magic != SETTINGS_MAGIC)  return 0;
     if (s->crc   != _calcCrc(s))     return 0;
-    if (s->pressureOn  <= 0.0f)      return 0;
-    if (s->pressureOff <= 0.0f)      return 0;
-    if (s->pumpMaxTimeSession <= 0)  return 0;
-    if (s->pressureOn  >= s->pressureOff) return 0;
-
-    // Дополнительные проверки на разумность
-    if (s->pressureOn > 10.0f) return 0;      // Не более 10 бар
-    if (s->pressureOff > 15.0f) return 0;     // Не более 15 бар
-    if (s->pumpMaxTimeSession > 86400) return 0; // Не более 24 часов
-
-    return 1;
+    return Settings_ValuesValid(s);
 }
+
+/* Old on-flash layout before current limits were added. */
+typedef struct {
+    uint32_t magic;
+    float    pressureOn;
+    float    pressureOff;
+    uint32_t pumpMaxTimeSession;
+    uint32_t crc;
+} SettingsV1;
 
 HAL_StatusTypeDef Settings_Load(Settings *s)
 {
     // Читаем прямо из Flash — она маппируется в адресное пространство
     memcpy(s, (const void *)SETTINGS_FLASH_PAGE_ADDR, sizeof(Settings));
 
-    HAL_StatusTypeDef result = HAL_OK;
-
-    if (!Settings_IsValid(s)) {
-        Settings_SetDefaults(s);
-        result = HAL_ERROR;   // Вернули дефолт — сигнализируем что было пусто
+    if (Settings_IsValid(s)) {
+        return HAL_OK;
     }
 
-    // ESP8266 должна знать текущие настройки сразу после загрузки —
-    // неважно, валидные они были во Flash или подставлены дефолтные.
-    // ВАЖНО: UART_Init() должен быть вызван ДО Settings_Load(), иначе
-    // это сообщение будет молча потеряно (s_huart ещё не установлен).
-    UART_sendSettings(s->pressureOn, s->pressureOff, s->pumpMaxTimeSession);
+    /* Migrate the old 10-field layout, keeping pressure thresholds and the
+       pump timeout. Current limits get their defaults. */
+    SettingsV1 old;
+    memcpy(&old, (const void *)SETTINGS_FLASH_PAGE_ADDR, sizeof(old));
+    uint32_t old_crc = _crc32((const uint8_t *)&old, offsetof(SettingsV1, crc));
+    if (old.magic == SETTINGS_MAGIC && old.crc == old_crc) {
+        Settings_SetDefaults(s);
+        s->pressureOn = old.pressureOn;
+        s->pressureOff = old.pressureOff;
+        s->pumpMaxTimeSession = old.pumpMaxTimeSession;
+        if (Settings_ValuesValid(s)) {
+            s->crc = _calcCrc(s);
+            return HAL_ERROR; /* main saves the new layout */
+        }
+    }
 
-    return result;
+    Settings_SetDefaults(s);
+    return HAL_ERROR;
 }
 
 HAL_StatusTypeDef Settings_Save(const Settings *s)
@@ -81,11 +114,9 @@ HAL_StatusTypeDef Settings_Save(const Settings *s)
     Settings tmp = *s;
     tmp.crc = _calcCrc(&tmp);
 
-    // Разблокируем Flash
     status = HAL_FLASH_Unlock();
     if (status != HAL_OK) return status;
 
-    // Стираем страницу
     FLASH_EraseInitTypeDef eraseInit = {
         .TypeErase   = FLASH_TYPEERASE_PAGES,
         .PageAddress = SETTINGS_FLASH_PAGE_ADDR,
@@ -98,7 +129,6 @@ HAL_StatusTypeDef Settings_Save(const Settings *s)
         return status;
     }
 
-    // Пишем по 4 байта (STM32F0 пишет halfword/word)
     const uint32_t *src  = (const uint32_t *)&tmp;
     uint32_t        addr = SETTINGS_FLASH_PAGE_ADDR;
     uint32_t        words = (sizeof(Settings) + 3) / 4;
@@ -113,9 +143,5 @@ HAL_StatusTypeDef Settings_Save(const Settings *s)
     }
 
     HAL_FLASH_Lock();
-
-    // Настройки успешно сохранены — сразу сообщаем актуальные значения на ESP8266
-    UART_sendSettings(tmp.pressureOn, tmp.pressureOff, tmp.pumpMaxTimeSession);
-
     return HAL_OK;
 }

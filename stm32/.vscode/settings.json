@@ -1,0 +1,22 @@
+{
+  "cmake.useCMakePresets": "always",
+  "cmake.configureOnOpen": true,
+  "cmake.buildBeforeRun": true,
+  "cmake.clearOutputBeforeBuild": true,
+
+  "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
+  "C_Cpp.intelliSenseEngine": "default",
+  "C_Cpp.errorSquiggles": "enabled",
+
+  "stm32cube-ide-clangd.enable": false,
+  "stm32cube-ide-clangd.detectExtensionConflicts": false,
+  "stm32cube-ide-build-cmake.ignoreCubeProjectDiscovery": true,
+  "stm32cube-ide-build-cmake.intellisense.enableAutomaticConfiguration": false,
+
+  "files.associations": {
+    "*.ld": "plaintext",
+    "*.s": "arm"
+  },
+
+  "cortex-debug.showDevDebugOutput": "none"
+}

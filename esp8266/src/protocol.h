@@ -1,0 +1,116 @@
+#pragma once
+
+#include <stdint.h>
+
+/*
+ * Water station UART protocol v2.
+ *
+ * 0xAA | VER | LEN | SEQ | CMD | PAYLOAD[LEN] | CRC8
+ *
+ * CRC8: Dallas/Maxim, poly 0x31, init 0, over VER..PAYLOAD.
+ */
+
+#define PROTO_SOF              0xAAu
+#define PROTO_VERSION          0x02u
+#define PROTO_MAX_PAYLOAD      32u
+#define PROTO_MAX_FRAME        (6u + PROTO_MAX_PAYLOAD)
+
+enum ProtoCmd : uint8_t {
+    PROTO_CMD_TELEMETRY      = 0x01,
+    PROTO_CMD_EVENT          = 0x02,
+    PROTO_CMD_CONFIG         = 0x03,
+
+    PROTO_CMD_GET_CONFIG     = 0x10,
+    PROTO_CMD_SET_CONFIG     = 0x11,
+    PROTO_CMD_SET_PUMP_MODE  = 0x12,
+    PROTO_CMD_SET_WATERING   = 0x13,
+    PROTO_CMD_SET_PRIORITY   = 0x14,
+    PROTO_CMD_CLEAR_FAULTS   = 0x15,
+    PROTO_CMD_GET_STATE      = 0x16,
+
+    PROTO_CMD_ACK            = 0x80
+};
+
+enum ProtoAckStatus : uint8_t {
+    PROTO_ACK_OK        = 0,
+    PROTO_ACK_BAD_LEN   = 1,
+    PROTO_ACK_BAD_VALUE = 2,
+    PROTO_ACK_BUSY      = 3,
+    PROTO_ACK_INTERNAL  = 4
+};
+
+enum ProtoPumpMode : uint8_t {
+    PROTO_PUMP_MODE_AUTO      = 0,
+    PROTO_PUMP_MODE_FILL      = 1,
+    PROTO_PUMP_MODE_WAIT_LOW  = 2,
+    PROTO_PUMP_MODE_DISABLED  = 3
+};
+
+enum ProtoPriority : uint8_t {
+    PROTO_PRIORITY_PUMP     = 0,
+    PROTO_PRIORITY_WATERING = 1
+};
+
+/* pumpFaults */
+#define PROTO_PF_TIMEOUT    (1u << 0)
+#define PROTO_PF_PRESSURE   (1u << 1)
+#define PROTO_PF_CURRENT    (1u << 2)
+#define PROTO_PF_STICKING   (1u << 3)
+
+/* wateringFaults */
+#define PROTO_WF_CURRENT    (1u << 0)
+#define PROTO_WF_STICKING   (1u << 1)
+#define PROTO_WF_TIMEOUT    (1u << 2)
+
+/* telemetry.flags */
+#define PROTO_FLAG_PUMP_ACTUAL      (1u << 0)
+#define PROTO_FLAG_WATER_ACTUAL     (1u << 1)
+#define PROTO_FLAG_PUMP_REQUESTED   (1u << 2)
+#define PROTO_FLAG_WATER_REQUESTED  (1u << 3)
+#define PROTO_FLAG_PRESSURE_VALID   (1u << 4)
+#define PROTO_FLAG_BUTTON_HOLD      (1u << 5)
+
+#pragma pack(push, 1)
+
+struct ProtoTelemetry {
+    uint16_t pressure_cbar;
+    int16_t  pump_current_ma;
+    int16_t  watering_current_ma;
+    int16_t  temperature_cc;
+    uint8_t  pump_faults;
+    uint8_t  watering_faults;
+    uint8_t  pump_mode;
+    uint8_t  priority;
+    uint8_t  flags;
+    uint32_t tick_ms;
+};
+
+struct ProtoConfig {
+    uint8_t  version;
+    uint16_t pressure_on_cbar;
+    uint16_t pressure_off_cbar;
+    uint32_t pump_max_time_s;
+    uint16_t pump_current_min_ca;
+    uint16_t pump_current_max_ca;
+    uint16_t watering_current_min_ca;
+    uint16_t watering_current_max_ca;
+};
+
+struct ProtoAck {
+    uint8_t acked_cmd;
+    uint8_t status;
+};
+
+struct ProtoEvent {
+    uint8_t  pump_id;
+    uint8_t  commanded;
+    uint8_t  actual;
+    uint32_t duration_s;
+};
+
+#pragma pack(pop)
+
+static_assert(sizeof(ProtoTelemetry) == 17, "ProtoTelemetry size");
+static_assert(sizeof(ProtoConfig) == 17, "ProtoConfig size");
+static_assert(sizeof(ProtoAck) == 2, "ProtoAck size");
+static_assert(sizeof(ProtoEvent) == 7, "ProtoEvent size");
