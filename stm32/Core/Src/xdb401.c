@@ -512,7 +512,8 @@ HAL_StatusTypeDef XDB401_Poll(XDB401_Handle *dev) {
 
     /* Пока датчик не восстановлен, раз в 5 минут напоминаем о себе. */
     if ((dev->health == XDB401_HEALTH_FAULT ||
-         dev->health == XDB401_HEALTH_RECOVERING) &&
+         dev->health == XDB401_HEALTH_RECOVERING ||
+         dev->health == XDB401_HEALTH_RECOVERED_PENDING) &&
         _elapsed(now, dev->lastHeartbeatTick) >= XDB401_HEARTBEAT_MS) {
         dev->lastHeartbeatTick = now;
         _pushEvent(dev, XDB401_EVT_STILL_FAULT, dev->faultReason,
