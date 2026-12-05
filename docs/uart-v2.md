@@ -18,6 +18,7 @@ Frame:
 | `0x01` | TELEMETRY | STM32 → ESP | 17 bytes |
 | `0x02` | EVENT | STM32 → ESP | 7 bytes |
 | `0x03` | CONFIG | STM32 → ESP | 17 bytes |
+| `0x04` | SENSOR_EVENT | STM32 → ESP | 16 bytes |
 | `0x10` | GET_CONFIG | ESP → STM32 | — |
 | `0x11` | SET_CONFIG | ESP → STM32 | 17 bytes |
 | `0x12` | SET_PUMP_MODE | ESP → STM32 | mode |
@@ -46,6 +47,37 @@ tick_ms             u32
 
 `flags`: bit0 pump actual, bit1 watering actual, bit2 pump requested,
 bit3 watering requested, bit4 pressure valid, bit5 button hold.
+
+## Sensor events (16 bytes)
+
+```text
+event                 u8   // 1 fault, 2 recovered, 3 frozen warning,
+                           // 4 still fault heartbeat, 5 recovering
+reason                u8   // 1 i2c, 2 stale, 3 frozen, 4 implausible
+flags                 u8   // bit0 pressure valid, bit1 pump actual
+recovery_count        u8
+pressure_cbar         u16  // last known, 0.01 bar
+reserved              u16
+duration_s            u32  // fault age or static age
+raw_pressure          u32  // last 24-bit raw value
+```
+
+STM32 sends `FAULT` when the pressure sensor becomes invalid (I2C loss,
+stale data, or frozen pressure while the pump is running). The pump is
+stopped and the pressure fault bit is set. Recovery attempts continue
+indefinitely with backoff.
+
+When valid readings return, STM32 waits 5 s / 10 valid samples and checks
+that the data is alive. After a frozen fault, or after a fault that happened
+while the pump was running, the 24-bit pressure reading must actually change;
+otherwise the error is not cleared and the pump stays off. For a normal I2C
+loss with the pump stopped, a stable but valid pressure is accepted. Then it
+clears only the pressure fault bit, logs `RECOVERED`, and puts the pump back
+into `AUTO` (unless the user had selected `DISABLED`).
+
+A frozen pressure while the pump is **off** produces only a warning log;
+it does not stop the pump. If the pump starts and the pressure still does
+not change for 10 s, that becomes a fault.
 
 ## Config (17 bytes)
 
@@ -80,8 +112,11 @@ bit3 sticking.
 `watering_faults`: bit0 current, bit1 sticking, bit2 timeout.
 
 A pump fault stops only the pressure pump; a watering fault stops only the
-watering pump. `CLEAR_FAULTS` with mask `0xFF` clears both, stops both pumps,
-silences the alarm and puts the pressure pump into `WAIT_LOW`.
+watering pump. The pressure fault bit is cleared automatically once the
+sensor is confirmed healthy again (see SENSOR_EVENT above). Other faults
+(timeout, current, sticking) remain latched. `CLEAR_FAULTS` with mask `0xFF`
+clears everything, stops both pumps, silences the alarm and puts the pressure
+pump into `WAIT_LOW`.
 
 ## Priority
 

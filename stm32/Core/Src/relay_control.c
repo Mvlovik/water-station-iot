@@ -148,7 +148,11 @@ void RelayControl_SetPumpMode(RelayPumpMode mode, float pressureBar)
 
     case RELAY_PUMP_MODE_WAIT_LOW:
         if (s_pumpTimer.isActive) Timer_Stop(&s_pumpTimer);
-        s_waitLowArmed = (pressureBar > s_pressureOn);
+        /* Если давление уже ниже порога - насос нужно запустить сразу.
+           Иначе ждём, пока давление поднимется выше порога и снова упадёт.
+           Раньше здесь было (pressureBar > s_pressureOn), из-за чего при
+           низком давлении насос мог не запуститься вообще. */
+        s_waitLowArmed = true;
         break;
 
     case RELAY_PUMP_MODE_DISABLED:

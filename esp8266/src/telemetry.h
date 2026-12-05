@@ -19,6 +19,7 @@ struct TelemSample {
 void Telemetry_Init(void);
 void Telemetry_OnFrame(const ProtoTelemetry &t);
 void Telemetry_OnEvent(const ProtoEvent &ev);
+void Telemetry_OnSensorEvent(const ProtoSensorEvent &ev);
 
 const ProtoTelemetry &Telemetry_Latest(void);
 bool Telemetry_HasUnsent(void);

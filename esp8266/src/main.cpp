@@ -3,6 +3,7 @@
 
 #include "ap_server.h"
 #include "config.h"
+#include "log.h"
 #include "net.h"
 #include "protocol.h"
 #include "telemetry.h"
@@ -158,6 +159,7 @@ void setup()
     Config_Load(g_config);
     UART_Init();
     Telemetry_Init();
+    Log_Init();
     Net_Init();
 
     UART_RequestConfig();
@@ -167,6 +169,7 @@ void loop()
 {
     UART_Loop();
     Net_Loop();
+    Log_Flush();
 
     if (g_stm32_online && !s_was_online) {
         UART_RequestConfig();

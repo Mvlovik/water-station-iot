@@ -26,6 +26,7 @@ button.alt{background:#374553}button.warn{background:#a33b3b}button.ok{backgroun
 .badge.on{background:#245c3a;color:#9ff0bd}.badge.off{background:#5a2b2b;color:#ffb3b3}
 .muted{color:#8293a5;font-size:12px}.fault{color:#ff8a8a;font-weight:600}
 #log{white-space:pre-wrap;font:12px monospace;color:#9fb0c0;min-height:18px}
+#journal{white-space:pre-wrap;font:12px monospace;color:#9fb0c0;margin:0;max-height:220px;overflow-y:auto}
 </style>
 </head>
 <body><div class="wrap">
@@ -50,6 +51,11 @@ button.alt{background:#374553}button.warn{background:#a33b3b}button.ok{backgroun
   </div>
   <div class="muted" style="margin-top:10px">Аварии насоса: <span id="pf" class="fault">—</span><br>
   Аварии полива: <span id="wf" class="fault">—</span></div>
+</div>
+
+<div class="card">
+  <h2>Журнал</h2>
+  <pre id="journal">—</pre>
 </div>
 
 <div class="card">
@@ -111,7 +117,9 @@ async function refresh(){
     const r=await fetch('/api/state'); const d=await r.json();
     badge($('wifi'),d.net.wifi,'OK','нет'); badge($('tcp'),d.net.tcp,'OK','нет'); badge($('stm32'),d.net.stm32,'OK','нет');
     $('netline').textContent = 'state='+d.net.state+' · IP '+d.net.ip+' · RSSI '+d.net.rssi+' · '+d.net.host+':'+d.net.port;
-    $('p').textContent=(d.p??0).toFixed(2); $('c1').textContent=(d.c1??0).toFixed(3); $('c2').textContent=(d.c2??0).toFixed(3);
+    const pv=((d.flags??0)&0x10)!==0;
+    $('p').textContent=pv?(d.p??0).toFixed(2):'—';
+    $('c1').textContent=(d.c1??0).toFixed(3); $('c2').textContent=(d.c2??0).toFixed(3);
     $('temp').textContent=(d.temp??0).toFixed(1); $('pm').textContent=MODES[d.pm]||('#'+d.pm);
     $('pr').textContent=d.pr?'полив':'насос';
     $('pf').textContent=faultText(d.pf); $('wf').textContent=faultText(d.wf);
@@ -143,7 +151,18 @@ async function scan(){
     b.onclick=()=>{ $('ssid').value=n.ssid; }; $('scanlist').appendChild(b); $('scanlist').appendChild(document.createTextNode(' '));
   }
 }
-(async()=>{ await fetch('/api/state').then(r=>r.json()).then(d=>{ if(d.cfg&&d.cfg.valid){num('pon',d.cfg.pon);num('poff',d.cfg.poff);num('tmax',d.cfg.tmax);num('ipmin',d.cfg.ipmin);num('ipmax',d.cfg.ipmax);num('iwmin',d.cfg.iwmin);num('iwmax',d.cfg.iwmax);} }); setInterval(refresh,1000); refresh(); })();
+function fmtUptime(s){s=Math.max(0,s|0);const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),x=s%60;return (h?h+':':'')+String(m).padStart(2,'0')+':'+String(x).padStart(2,'0');}
+const CAT={error:'ошибка',warning:'внимание',recovery:'восстановление',info:'инфо'};
+async function loadJournal(){
+  try{
+    const r=await fetch('/api/logs'); const d=await r.json();
+    const a=(d.logs||[]).slice().reverse();
+    $('journal').textContent = a.length
+      ? a.map(x=>'['+fmtUptime(x.t)+'] '+(CAT[x.c]||x.c)+': '+x.m).join('\n')
+      : '—';
+  }catch(e){}
+}
+(async()=>{ await fetch('/api/state').then(r=>r.json()).then(d=>{ if(d.cfg&&d.cfg.valid){num('pon',d.cfg.pon);num('poff',d.cfg.poff);num('tmax',d.cfg.tmax);num('ipmin',d.cfg.ipmin);num('ipmax',d.cfg.ipmax);num('iwmin',d.cfg.iwmin);num('iwmax',d.cfg.iwmax);} }); setInterval(refresh,1000); setInterval(loadJournal,5000); refresh(); loadJournal(); })();
 </script>
 </div></body></html>
 )rawliteral";

@@ -22,6 +22,7 @@ typedef enum {
     PROTO_CMD_TELEMETRY      = 0x01,
     PROTO_CMD_EVENT          = 0x02,
     PROTO_CMD_CONFIG         = 0x03,
+    PROTO_CMD_SENSOR_EVENT   = 0x04,
 
     PROTO_CMD_GET_CONFIG     = 0x10,
     PROTO_CMD_SET_CONFIG     = 0x11,
@@ -73,6 +74,29 @@ typedef enum {
 #define PROTO_FLAG_PRESSURE_VALID   (1u << 4)
 #define PROTO_FLAG_BUTTON_HOLD      (1u << 5)
 
+/* SENSOR_EVENT.event */
+typedef enum {
+    PROTO_SENSOR_EVT_FAULT       = 1,
+    PROTO_SENSOR_EVT_RECOVERED   = 2,
+    PROTO_SENSOR_EVT_FROZEN_WARN = 3,
+    PROTO_SENSOR_EVT_STILL_FAULT = 4,
+    PROTO_SENSOR_EVT_RECOVERING  = 5
+} ProtoSensorEventType;
+
+/* SENSOR_EVENT.reason */
+typedef enum {
+    PROTO_SENSOR_REASON_NONE       = 0,
+    PROTO_SENSOR_REASON_I2C        = 1,
+    PROTO_SENSOR_REASON_STALE      = 2,
+    PROTO_SENSOR_REASON_FROZEN     = 3,
+    PROTO_SENSOR_REASON_IMPLAUSIBLE = 4
+} ProtoSensorReason;
+
+/* SENSOR_EVENT.flags */
+#define PROTO_SENSOR_FLAG_PRESSURE_VALID (1u << 0)
+#define PROTO_SENSOR_FLAG_PUMP_ACTUAL    (1u << 1)
+#define PROTO_SENSOR_FLAG_PUMP_REQUESTED (1u << 2)
+
 #pragma pack(push, 1)
 
 typedef struct {
@@ -111,11 +135,23 @@ typedef struct {
     uint32_t duration_s;
 } ProtoEvent;
 
+typedef struct {
+    uint8_t  event;
+    uint8_t  reason;
+    uint8_t  flags;
+    uint8_t  recovery_count;
+    uint16_t pressure_cbar;       /* 0.01 bar, last known */
+    uint16_t reserved;
+    uint32_t duration_s;          /* fault age or static age */
+    uint32_t raw_pressure;        /* last 24-bit raw value */
+} ProtoSensorEvent;
+
 #pragma pack(pop)
 
 _Static_assert(sizeof(ProtoTelemetry) == 17, "ProtoTelemetry size");
 _Static_assert(sizeof(ProtoConfig) == 17, "ProtoConfig size");
 _Static_assert(sizeof(ProtoAck) == 2, "ProtoAck size");
 _Static_assert(sizeof(ProtoEvent) == 7, "ProtoEvent size");
+_Static_assert(sizeof(ProtoSensorEvent) == 16, "ProtoSensorEvent size");
 
 #endif /* INC_PROTOCOL_H_ */

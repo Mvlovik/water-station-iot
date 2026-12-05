@@ -1,5 +1,6 @@
 #include "net.h"
 #include "config.h"
+#include "log.h"
 #include "uart.h"
 #include "telemetry.h"
 #include "ap_server.h"
@@ -53,6 +54,7 @@ static void go_online(void)
     send_hello();
     UART_RequestConfig();
     UART_RequestState();
+    Log_Add("info", "Связь с espapi восстановлена");
 }
 
 static void enter_ap(void)
@@ -65,6 +67,7 @@ static void enter_ap(void)
     s_state = NET_AP;
     s_ap_check_ms = millis();
     s_ap_last_tcp = millis();
+    Log_Add("warning", "Связь с espapi потеряна, включён AP-режим");
     Serial.println("net: AP fallback enabled");
 }
 
@@ -94,6 +97,7 @@ static void leave_ap_and_online(void)
     send_hello();
     UART_RequestConfig();
     UART_RequestState();
+    Log_Add("info", "Связь с espapi восстановлена, AP-режим выключен");
     Serial.println("net: router/site available, leaving AP");
 }
 
@@ -141,6 +145,7 @@ void Net_Loop(void)
             s_state = NET_RECONNECT;
             s_deadline = millis() + 120000u;   /* 2 minutes */
             s_last_retry = 0;
+            Log_Add("warning", "Связь с espapi потеряна");
             Serial.println("net: link lost, reconnecting");
         }
         break;

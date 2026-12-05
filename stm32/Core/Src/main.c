@@ -24,6 +24,16 @@ IWDG_HandleTypeDef hiwdg;
 #define CURRENT_PUMP_STICKING 1.5f
 #define CURRENT_WATERING_STICKING 1.5f
 
+_Static_assert((int)XDB401_EVT_FAULT       == (int)PROTO_SENSOR_EVT_FAULT, "sensor event fault");
+_Static_assert((int)XDB401_EVT_RECOVERED   == (int)PROTO_SENSOR_EVT_RECOVERED, "sensor event recovered");
+_Static_assert((int)XDB401_EVT_FROZEN_WARN == (int)PROTO_SENSOR_EVT_FROZEN_WARN, "sensor event frozen");
+_Static_assert((int)XDB401_EVT_STILL_FAULT == (int)PROTO_SENSOR_EVT_STILL_FAULT, "sensor event still");
+_Static_assert((int)XDB401_EVT_RECOVERING  == (int)PROTO_SENSOR_EVT_RECOVERING, "sensor event recovering");
+_Static_assert((int)XDB401_REASON_I2C        == (int)PROTO_SENSOR_REASON_I2C, "sensor reason i2c");
+_Static_assert((int)XDB401_REASON_STALE      == (int)PROTO_SENSOR_REASON_STALE, "sensor reason stale");
+_Static_assert((int)XDB401_REASON_FROZEN     == (int)PROTO_SENSOR_REASON_FROZEN, "sensor reason frozen");
+_Static_assert((int)XDB401_REASON_IMPLAUSIBLE== (int)PROTO_SENSOR_REASON_IMPLAUSIBLE, "sensor reason impl");
+
 float currentPump = 0.0f;
 float currentWatering = 0.0f;
 float lastPressureBar = 0.0f;
@@ -93,6 +103,7 @@ void buttonTick(void);
 static void sendCurrentConfig(uint8_t seq);
 static void buildTelemetry(ProtoTelemetry *t);
 static void clearFaults(uint8_t mask);
+static void handleSensorEvents(void);
 
 int main(void)
 {
@@ -157,6 +168,7 @@ int main(void)
         Speaker_Update(&speaker);
         ledTick();
 
+        XDB401_SetPumpRunning(&pressureSensor, RelayControl_IsPumpActuallyOn());
         XDB401_Poll(&pressureSensor);
         ACS_Update(&acs1);
         ACS_Update(&acs2);
@@ -172,6 +184,7 @@ int main(void)
 
         lastPressureBar = pressureSensor.lastPressureBar;
         lastTempC = pressureSensor.lastTemperatureC;
+        handleSensorEvents();
         //if (!XDB401_IsStale(&pressureSensor, XDB401_STALE_TIMEOUT_MS)) {
 
         if (pumpFaults == 0 && XDB401_IsDataValid(&pressureSensor)) {
@@ -359,6 +372,44 @@ static void clearFaults(uint8_t mask)
     errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
     if (!errorStatus) {
         Speaker_Stop(&speaker);
+    }
+}
+
+static void handleSensorEvents(void)
+{
+    XDB401_Event ev;
+
+    while (XDB401_ConsumeEvent(&pressureSensor, &ev)) {
+        ProtoSensorEvent out;
+        memset(&out, 0, sizeof(out));
+        out.event          = (uint8_t)ev.type;
+        out.reason         = (uint8_t)ev.reason;
+        out.flags          = ev.flags;
+        out.recovery_count = ev.recoveryCount;
+        out.pressure_cbar  = ev.pressureCbar;
+        out.duration_s     = ev.durationS;
+        out.raw_pressure   = ev.rawPressure;
+        UART_sendSensorEvent(&out);
+
+        if (ev.type == XDB401_EVT_FAULT) {
+            pumpFaults |= PROTO_PF_PRESSURE;
+            RelayControl_PumpOff();
+            errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
+        } else if (ev.type == XDB401_EVT_RECOVERED) {
+            /* Автоматически снимаем только аварию датчика давления.
+               Остальные аварии (ток, таймаут, залипание) остаются. */
+            pumpFaults &= (uint8_t)~PROTO_PF_PRESSURE;
+            errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
+
+            if (pumpFaults == 0 &&
+                RelayControl_GetPumpMode() != RELAY_PUMP_MODE_DISABLED) {
+                /* Давление подтверждено, возвращаем обычную автоматику. */
+                RelayControl_SetPumpMode(RELAY_PUMP_MODE_AUTO, lastPressureBar);
+            }
+            if (!errorStatus) {
+                Speaker_Stop(&speaker);
+            }
+        }
     }
 }
 

@@ -23,8 +23,24 @@
 #define XDB401_PLAUSIBILITY_OVERRIDE  3u
 /* Если валидных чтений нет дольше этого времени - данные невалидны */
 #define XDB401_VALID_TIMEOUT_MS    3000u
-/* Одинаковый 24-битный отсчёт дольше 60 секунд (25 Гц) - признак зависания */
-#define XDB401_FROZEN_SAMPLES      1500u
+
+/* Подтверждение восстановления: столько валидных чтений/времени */
+#define XDB401_HEALTHY_SAMPLES     10u
+#define XDB401_HEALTHY_MS          5000u
+
+/* Насос работает, а давление не меняется - авария */
+#define XDB401_FROZEN_RUN_MS       10000u
+/* Насос стоит: долго неизменные данные - только предупреждение */
+#define XDB401_FROZEN_IDLE_MS      60000u
+
+/* Backoff попыток восстановления шины */
+#define XDB401_RECOVERY_BACKOFF_MIN_MS 500u
+#define XDB401_RECOVERY_BACKOFF_MAX_MS 5000u
+
+/* Пока датчик не восстановлен, раз в 5 минут пишем heartbeat */
+#define XDB401_HEARTBEAT_MS        300000u
+
+#define XDB401_EVENT_QUEUE_SIZE    4u
 
 typedef enum {
     XDB401_IDLE = 0,
@@ -44,6 +60,42 @@ typedef enum {
     RECOVERY_PHASE_DONE
 } I2CRecoveryPhase;
 
+typedef enum {
+    XDB401_HEALTH_BOOT = 0,
+    XDB401_HEALTH_OK,
+    XDB401_HEALTH_SUSPECT,
+    XDB401_HEALTH_FAULT,
+    XDB401_HEALTH_RECOVERING,
+    XDB401_HEALTH_RECOVERED_PENDING
+} XDB401_Health;
+
+typedef enum {
+    XDB401_REASON_NONE = 0,
+    XDB401_REASON_I2C,
+    XDB401_REASON_STALE,
+    XDB401_REASON_FROZEN,
+    XDB401_REASON_IMPLAUSIBLE
+} XDB401_Reason;
+
+typedef enum {
+    XDB401_EVT_NONE = 0,
+    XDB401_EVT_FAULT,
+    XDB401_EVT_RECOVERED,
+    XDB401_EVT_FROZEN_WARN,
+    XDB401_EVT_STILL_FAULT,
+    XDB401_EVT_RECOVERING
+} XDB401_EventType;
+
+typedef struct {
+    XDB401_EventType type;
+    XDB401_Reason    reason;
+    uint8_t          flags;
+    uint8_t          recoveryCount;
+    uint16_t         pressureCbar;
+    uint32_t         durationS;
+    uint32_t         rawPressure;
+} XDB401_Event;
+
 typedef struct {
     I2C_HandleTypeDef *hi2c;
 
@@ -62,21 +114,51 @@ typedef struct {
     uint32_t     lastValidReadTick;
 
     uint32_t lastRawPressure;
-    uint16_t sameRawCount;
+    uint32_t lastRawChangeTick;
+    uint32_t lastTempRaw;
+    uint32_t lastTempChangeTick;
     bool     frozen;
+    bool     frozenWarned;
+
+    XDB401_Health health;
+    XDB401_Reason faultReason;
+    uint32_t      faultStartTick;
+    uint32_t      faultRawPressure;
+    uint32_t      faultRawTemp;
+    bool          rawChangedSinceFault;
+    bool          tempChangedSinceFault;
+    bool          faultPumpRunning;
+    uint32_t      healthSinceTick;
+    uint8_t       healthSamples;
+    uint32_t      lastHeartbeatTick;
+    bool          recoveryLogged;
 
     uint8_t  recoveryPhase;
     uint8_t  recoveryClockCount;
     uint32_t recoveryStepTick;
     uint32_t lastRecoveryTick;
+    uint32_t recoveryBackoffMs;
     uint8_t  recoveryCount;
+
+    bool pumpRunning;
+
+    XDB401_Event events[XDB401_EVENT_QUEUE_SIZE];
+    uint8_t      eventHead;
+    uint8_t      eventTail;
+    uint8_t      eventCount;
 
     float lastPressureBar;
     float lastTemperatureC;
 } XDB401_Handle;
 
 void XDB401_Init(XDB401_Handle *dev, I2C_HandleTypeDef *hi2c);
+void XDB401_SetPumpRunning(XDB401_Handle *dev, bool running);
 HAL_StatusTypeDef XDB401_Poll(XDB401_Handle *dev);
+bool XDB401_ConsumeEvent(XDB401_Handle *dev, XDB401_Event *out);
+
+XDB401_Health XDB401_GetHealth(const XDB401_Handle *dev);
+XDB401_Reason XDB401_GetFaultReason(const XDB401_Handle *dev);
+uint8_t XDB401_GetRecoveryCount(const XDB401_Handle *dev);
 
 bool XDB401_IsDataValid(const XDB401_Handle *dev);
 bool XDB401_IsStale(const XDB401_Handle *dev, uint32_t timeoutMs);

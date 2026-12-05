@@ -1,6 +1,7 @@
 #include "ap_server.h"
 #include "ap_page.h"
 #include "config.h"
+#include "log.h"
 #include "net.h"
 #include "telemetry.h"
 #include "uart.h"
@@ -82,6 +83,13 @@ static void handle_root(void)
 static void handle_state(void)
 {
     server.send(200, "application/json", build_state());
+}
+
+static void handle_logs(void)
+{
+    String out;
+    Log_Json(out, 20);
+    server.send(200, "application/json", out);
 }
 
 static void handle_cmd(void)
@@ -206,6 +214,7 @@ void AP_Start(void)
 
     server.on("/", HTTP_GET, handle_root);
     server.on("/api/state", HTTP_GET, handle_state);
+    server.on("/api/logs", HTTP_GET, handle_logs);
     server.on("/api/cmd", HTTP_POST, handle_cmd);
     server.on("/api/settings", HTTP_POST, handle_settings);
     server.on("/api/wifi", HTTP_POST, handle_wifi);

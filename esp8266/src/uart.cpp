@@ -196,6 +196,14 @@ static void handle_frame(uint8_t cmd, uint8_t len, uint8_t seq)
         }
         break;
 
+    case PROTO_CMD_SENSOR_EVENT:
+        if (len == sizeof(ProtoSensorEvent)) {
+            ProtoSensorEvent ev;
+            memcpy(&ev, s_payload, sizeof(ev));
+            Telemetry_OnSensorEvent(ev);
+        }
+        break;
+
     case PROTO_CMD_ACK:
         if (len == sizeof(ProtoAck)) {
             ProtoAck ack;

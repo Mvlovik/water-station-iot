@@ -1,7 +1,7 @@
 #include "uart.h"
 #include <string.h>
 
-#define UART_TX_QUEUE_SIZE   4u
+#define UART_TX_QUEUE_SIZE   8u
 #define UART_RX_QUEUE_SIZE   4u
 #define UART_TX_STUCK_MS     200u
 
@@ -366,4 +366,11 @@ void UART_sendEventPump(uint8_t pump_id, bool commanded_state,
     ev.duration_s = duration_sec;
     send_frame(PROTO_CMD_EVENT, (const uint8_t *)&ev,
                (uint8_t)sizeof(ProtoEvent), 0);
+}
+
+void UART_sendSensorEvent(const ProtoSensorEvent *event)
+{
+    if (event == NULL) return;
+    send_frame(PROTO_CMD_SENSOR_EVENT, (const uint8_t *)event,
+               (uint8_t)sizeof(ProtoSensorEvent), 0);
 }

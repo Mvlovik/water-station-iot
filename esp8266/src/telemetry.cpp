@@ -1,6 +1,8 @@
 #include "telemetry.h"
+#include "log.h"
 #include "uart.h"
 
+#include <stdio.h>
 #include <string.h>
 
 static TelemSample s_buf[TELEM_BUF_SIZE];
@@ -9,6 +11,36 @@ static uint32_t    s_sent = 0;
 static uint32_t    s_last_sample_ms = 0;
 static ProtoTelemetry s_latest;
 
+static uint32_t s_last_sensor_event_ms = 0;
+static bool     s_have_prev_pressure = false;
+static bool     s_prev_pressure_fault = false;
+static bool     s_prev_pressure_valid = false;
+
+static const char *sensor_reason_text(uint8_t reason)
+{
+    switch (reason) {
+    case PROTO_SENSOR_REASON_I2C:        return "потеря связи по I2C";
+    case PROTO_SENSOR_REASON_STALE:      return "нет валидных данных";
+    case PROTO_SENSOR_REASON_FROZEN:     return "давление не меняется";
+    case PROTO_SENSOR_REASON_IMPLAUSIBLE:return "недостоверные показания";
+    default:                             return "неизвестная причина";
+    }
+}
+
+static void duration_text(char *out, size_t out_size, uint32_t seconds)
+{
+    if (seconds < 60u) {
+        snprintf(out, out_size, "%lu с", (unsigned long)seconds);
+    } else if (seconds < 3600u) {
+        snprintf(out, out_size, "%lu мин %lu с",
+                 (unsigned long)(seconds / 60u), (unsigned long)(seconds % 60u));
+    } else {
+        snprintf(out, out_size, "%lu ч %lu мин",
+                 (unsigned long)(seconds / 3600u),
+                 (unsigned long)((seconds % 3600u) / 60u));
+    }
+}
+
 void Telemetry_Init(void)
 {
     memset(&s_latest, 0, sizeof(s_latest));
@@ -16,13 +48,44 @@ void Telemetry_Init(void)
     s_total = 0;
     s_sent = 0;
     s_last_sample_ms = millis() - 1000u;
+    s_last_sensor_event_ms = millis() - 10000u;
+    s_have_prev_pressure = false;
+    s_prev_pressure_fault = false;
+    s_prev_pressure_valid = false;
 }
 
 void Telemetry_OnFrame(const ProtoTelemetry &t)
 {
     s_latest = t;
 
+    bool pressureFault = (t.pump_faults & 0x02u) != 0;
+    bool pressureValid = (t.flags & PROTO_FLAG_PRESSURE_VALID) != 0;
     uint32_t now = millis();
+    bool recentEvent = (now - s_last_sensor_event_ms) < 3000u;
+
+    if (!s_have_prev_pressure) {
+        if (pressureFault) {
+            Log_Add("error", "Датчик давления: авария (по телеметрии)");
+        }
+    } else {
+        if (pressureFault && !s_prev_pressure_fault && !recentEvent) {
+            Log_Add("error", "Датчик давления: авария (по телеметрии)");
+        }
+        if (!pressureFault && s_prev_pressure_fault && !recentEvent) {
+            Log_Add("recovery", "Датчик давления: ошибка снята (по телеметрии)");
+        }
+        if (!pressureValid && s_prev_pressure_valid && !recentEvent) {
+            Log_Add("warning", "Датчик давления: нет достоверных данных (по телеметрии)");
+        }
+        if (pressureValid && !s_prev_pressure_valid && !recentEvent &&
+            !pressureFault) {
+            Log_Add("info", "Датчик давления: данные снова достоверны (по телеметрии)");
+        }
+    }
+    s_have_prev_pressure = true;
+    s_prev_pressure_fault = pressureFault;
+    s_prev_pressure_valid = pressureValid;
+
     if ((now - s_last_sample_ms) < 1000u) return;
     s_last_sample_ms = now;
 
@@ -45,6 +108,66 @@ void Telemetry_OnFrame(const ProtoTelemetry &t)
 void Telemetry_OnEvent(const ProtoEvent &ev)
 {
     (void)ev;
+}
+
+void Telemetry_OnSensorEvent(const ProtoSensorEvent &ev)
+{
+    char duration[32];
+    duration_text(duration, sizeof(duration), ev.duration_s);
+    const char *reason = sensor_reason_text(ev.reason);
+    float pressure = ev.pressure_cbar / 100.0f;
+
+    switch (ev.event) {
+    case PROTO_SENSOR_EVT_FAULT:
+        if (ev.reason == PROTO_SENSOR_REASON_FROZEN) {
+            Log_Addf("error",
+                     "Датчик давления: давление не меняется %s при работающем насосе; "
+                     "насос выключен (%.2f бар, raw 0x%06lX)",
+                     duration, pressure, (unsigned long)ev.raw_pressure);
+        } else {
+            Log_Addf("error",
+                     "Датчик давления: %s; насос выключен (%.2f бар, raw 0x%06lX)",
+                     reason, pressure, (unsigned long)ev.raw_pressure);
+        }
+        break;
+
+    case PROTO_SENSOR_EVT_RECOVERED:
+        Log_Addf("recovery",
+                 "Датчик давления восстановлен через %s, попыток %u, "
+                 "давление %.2f бар; ошибка снята",
+                 duration, (unsigned)ev.recovery_count, pressure);
+        break;
+
+    case PROTO_SENSOR_EVT_FROZEN_WARN:
+        if (ev.flags & PROTO_SENSOR_FLAG_PRESSURE_VALID) {
+            Log_Addf("warning",
+                     "Датчик давления: данные не меняются %s (насос выключен) — "
+                     "предупреждение (%.2f бар, raw 0x%06lX)",
+                     duration, pressure, (unsigned long)ev.raw_pressure);
+        } else {
+            Log_Addf("warning",
+                     "Датчик давления: данные не меняются %s; ошибка не снята "
+                     "(%.2f бар, raw 0x%06lX)",
+                     duration, pressure, (unsigned long)ev.raw_pressure);
+        }
+        break;
+
+    case PROTO_SENSOR_EVT_STILL_FAULT:
+        Log_Addf("warning",
+                 "Датчик давления не восстановлен: %s, попыток %u (%s)",
+                 duration, (unsigned)ev.recovery_count, reason);
+        break;
+
+    case PROTO_SENSOR_EVT_RECOVERING:
+        Log_Addf("info", "Датчик давления: восстановление шины, попытка %u",
+                 (unsigned)ev.recovery_count + 1u);
+        break;
+
+    default:
+        break;
+    }
+
+    s_last_sensor_event_ms = millis();
 }
 
 const ProtoTelemetry &Telemetry_Latest(void)

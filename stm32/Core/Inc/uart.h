@@ -44,6 +44,7 @@ void UART_sendConfig(const ProtoConfig *config, uint8_t seq);
 void UART_sendAck(uint8_t seq, uint8_t acked_cmd, uint8_t status);
 void UART_sendEventPump(uint8_t pump_id, bool commanded_state,
                         bool actual_state, uint32_t duration_sec);
+void UART_sendSensorEvent(const ProtoSensorEvent *event);
 
 #ifdef __cplusplus
 }
