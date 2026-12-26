@@ -6,7 +6,7 @@
 #define UART_TX_STUCK_MS     200u
 
 /* ------------------------------------------------------------------------- */
-/* CRC8 (Dallas/Maxim, poly 0x31)                                            */
+/* CRC8 (MSB-first, poly 0x31)                                            */
 /* ------------------------------------------------------------------------- */
 
 static uint8_t crc8_update(uint8_t crc, uint8_t data)
@@ -44,7 +44,7 @@ static uint8_t  s_tx_buf[UART_TX_QUEUE_SIZE][PROTO_MAX_FRAME];
 static uint8_t  s_tx_len[UART_TX_QUEUE_SIZE];
 static uint8_t  s_tx_head = 0;
 static uint8_t  s_tx_tail = 0;
-static uint8_t  s_tx_count = 0;
+static volatile uint8_t s_tx_count = 0;
 static volatile bool     s_tx_busy = false;
 static volatile uint32_t s_tx_start_tick = 0;
 
@@ -71,9 +71,11 @@ static bool tx_enqueue(const uint8_t *frame, uint8_t len)
     memcpy(s_tx_buf[s_tx_head], frame, len);
     s_tx_len[s_tx_head] = len;
     s_tx_head = (uint8_t)((s_tx_head + 1u) % UART_TX_QUEUE_SIZE);
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     s_tx_count++;
-
     tx_start_next();
+    __set_PRIMASK(mask);
     return true;
 }
 
@@ -126,7 +128,7 @@ static uint8_t  s_rx_payload[PROTO_MAX_PAYLOAD];
 static UART_Command s_rx_queue[UART_RX_QUEUE_SIZE];
 static uint8_t s_rx_head = 0;
 static uint8_t s_rx_tail = 0;
-static uint8_t s_rx_count = 0;
+static volatile uint8_t s_rx_count = 0;
 
 static void rx_queue_push(const UART_Command *cmd)
 {
@@ -327,9 +329,12 @@ bool UART_read(UART_Command *out)
         return false;
     }
 
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
     *out = s_rx_queue[s_rx_tail];
     s_rx_tail = (uint8_t)((s_rx_tail + 1u) % UART_RX_QUEUE_SIZE);
     s_rx_count--;
+    __set_PRIMASK(mask);
     return true;
 }
 

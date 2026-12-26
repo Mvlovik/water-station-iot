@@ -14,6 +14,8 @@ struct TelemSample {
     uint8_t  pump_faults;
     uint8_t  watering_faults;
     uint8_t  flags;
+    uint16_t mains_dv;
+    uint8_t  mains_status;
 };
 
 void Telemetry_Init(void);

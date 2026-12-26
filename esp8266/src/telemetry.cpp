@@ -98,6 +98,8 @@ void Telemetry_OnFrame(const ProtoTelemetry &t)
     s.pump_faults = t.pump_faults;
     s.watering_faults = t.watering_faults;
     s.flags = t.flags;
+    s.mains_dv = t.mains_dv;
+    s.mains_status = t.mains_status;
     s_total++;
 
     if (s_total - s_sent > TELEM_BUF_SIZE) {
@@ -201,6 +203,12 @@ void Telemetry_LiveJson(String &out)
     out += String(t.priority);
     out += ",\"flags\":";
     out += String(t.flags);
+    out += ",\"voltage\":";
+    out += String(t.mains_dv / 10.0f, 1);
+    out += ",\"vrms10\":";
+    out += String(t.adc_rms_x10);
+    out += ",\"vstate\":";
+    out += String(t.mains_status);
     out += ",\"online\":";
     out += (g_stm32_online ? "true" : "false");
     out += "}";
@@ -222,6 +230,12 @@ void Telemetry_ConfigJson(String &out)
     out += String(g_stm32_config.watering_current_min_ca / 100.0f, 2);
     out += ",\"iwmax\":";
     out += String(g_stm32_config.watering_current_max_ca / 100.0f, 2);
+    out += ",\"vmin\":";
+    out += String(g_stm32_config.vmin);
+    out += ",\"vmax\":";
+    out += String(g_stm32_config.vmax);
+    out += ",\"vgain\":";
+    out += String(g_stm32_config.vgain);
     out += "}";
 }
 
@@ -235,7 +249,9 @@ bool Telemetry_BatchJson(String &out, uint16_t max_points, uint16_t &count)
     if (avail > max_points) avail = max_points;
     if (avail == 0) return false;
 
-    out = "{\"type\":\"history\",\"data\":[";
+    out = "{\"type\":\"history\",\"now\":";
+    out += String(millis());
+    out += ",\"data\":[";
     for (uint32_t i = 0; i < avail; i++) {
         const TelemSample &s = s_buf[(s_sent + i) % TELEM_BUF_SIZE];
         if (i) out += ",";
@@ -253,6 +269,10 @@ bool Telemetry_BatchJson(String &out, uint16_t max_points, uint16_t &count)
         out += String((uint8_t)(s.pump_faults | (s.watering_faults << 4)));
         out += ",\"s\":";
         out += String(s.flags);
+        out += ",\"dv\":";
+        out += String(s.mains_dv);
+        out += ",\"vs\":";
+        out += String(s.mains_status);
         out += "}";
     }
     out += "]}";

@@ -7,6 +7,7 @@
 #include <string.h>
 #include "settings.h"
 #include "current_sensor.h"
+#include "mains.h"
 #include "uart.h"
 #include "protocol.h"
 #include "speaker.h"
@@ -80,6 +81,8 @@ UART_HandleTypeDef huart2;
 XDB401_Handle pressureSensor;
 Speaker_Handle speaker;
 Settings           settings;
+static MainsWindow mains = { .rms10 = UINT16_MAX };
+static ACS_Handle voltageAdc;
 TIM_HandleTypeDef htim1;
 ACS_Handle acs1;
 ACS_Handle acs2;
@@ -141,6 +144,7 @@ int main(void)
 	s_wasErrorFree = !errorStatus;
 	*/
 
+    ACS_Init(&voltageAdc, &hadc, ADC_CHANNEL_4);
     ACS_Init(&acs1, &hadc, ADC_CHANNEL_8);
     ACS_Init(&acs2, &hadc, ADC_CHANNEL_9);
 
@@ -172,6 +176,8 @@ int main(void)
         XDB401_Poll(&pressureSensor);
         ACS_Update(&acs1);
         ACS_Update(&acs2);
+        uint32_t ms = HAL_GetTick();
+        if (ms != mains.last) mains_sample(&mains, ms, ACS_ReadRaw(&voltageAdc));
 
     	currentPump = ACS_GetCurrent(&acs1);
     	currentWatering = ACS_GetCurrent(&acs2);
@@ -304,7 +310,10 @@ static void sendCurrentConfig(uint8_t seq)
 {
     ProtoConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.version = 1;
+    cfg.version = 2;
+    cfg.vmin = settings.vmin;
+    cfg.vmax = settings.vmax;
+    cfg.vgain = settings.vgain;
     cfg.pressure_on_cbar  = (uint16_t)(settings.pressureOn * 100.0f + 0.5f);
     cfg.pressure_off_cbar = (uint16_t)(settings.pressureOff * 100.0f + 0.5f);
     cfg.pump_max_time_s   = settings.pumpMaxTimeSession;
@@ -342,6 +351,10 @@ static void buildTelemetry(ProtoTelemetry *t)
     t->flags = flags;
 
     t->tick_ms = HAL_GetTick();
+    t->adc_rms_x10 = mains.rms10;
+    uint16_t dv;
+    t->mains_status = mains_state(mains.rms10, settings.vgain, settings.vmin, settings.vmax, &dv);
+    t->mains_dv = dv;
 }
 
 static void clearFaults(uint8_t mask)
@@ -435,7 +448,10 @@ void calcUART(void)
             tmp.wateringCurrentMin = (float)cmd.config.watering_current_min_ca / 100.0f;
             tmp.wateringCurrentMax = (float)cmd.config.watering_current_max_ca / 100.0f;
 
-            if (!Settings_ValuesValid(&tmp)) {
+            tmp.vmin = cmd.config.vmin;
+            tmp.vmax = cmd.config.vmax;
+            tmp.vgain = cmd.config.vgain;
+            if (cmd.config.version != 2 || !Settings_ValuesValid(&tmp)) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_BAD_VALUE);
                 break;
             }
@@ -708,7 +724,8 @@ static void MX_ADC_Init(void)
     hadc.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_NONE;
     hadc.Init.DMAContinuousRequests = DISABLE;
     hadc.Init.Overrun               = ADC_OVR_DATA_PRESERVED;
-    HAL_ADC_Init(&hadc);
+    if (HAL_ADC_Init(&hadc) != HAL_OK ||
+        HAL_ADCEx_Calibration_Start(&hadc) != HAL_OK) Error_Handler();
 }
 
 void MX_I2C1_Init(void)

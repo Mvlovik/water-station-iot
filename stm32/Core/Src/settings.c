@@ -29,6 +29,8 @@ void Settings_SetDefaults(Settings *s)
 {
     memset(s, 0, sizeof(*s));
     s->magic       = SETTINGS_MAGIC;
+    s->vmin = 207;
+    s->vmax = 253;
     s->pressureOn  = SETTINGS_DEFAULT_P_ON;
     s->pressureOff = SETTINGS_DEFAULT_P_OFF;
     s->pumpMaxTimeSession = SETTINGS_DEFAULT_PUMP_MAX_TIME_SESSION;
@@ -41,6 +43,7 @@ void Settings_SetDefaults(Settings *s)
 
 uint8_t Settings_ValuesValid(const Settings *s)
 {
+    if (s->vmin < 1 || s->vmin >= s->vmax || s->vmax > 400 || s->vgain > 10000) return 0;
     if (s->pressureOn  <= 0.0f)      return 0;
     if (s->pressureOff <= 0.0f)      return 0;
     if (s->pumpMaxTimeSession == 0)  return 0;
@@ -86,6 +89,19 @@ HAL_StatusTypeDef Settings_Load(Settings *s)
         return HAL_OK;
     }
 
+    /* The previous CRC occupied the first four bytes of the new tail. */
+    uint32_t previous_crc;
+    memcpy(&previous_crc, &s->vmin, sizeof(previous_crc));
+    if (s->magic == SETTINGS_MAGIC &&
+        previous_crc == _crc32((const uint8_t *)s, offsetof(Settings, vmin))) {
+        s->vmin = 207;
+        s->vmax = 253;
+        s->vgain = 0;
+        s->reserved = 0;
+        s->crc = _calcCrc(s);
+        if (Settings_ValuesValid(s)) return HAL_OK; /* persist on first edit */
+    }
+
     /* Migrate the old 10-field layout, keeping pressure thresholds and the
        pump timeout. Current limits get their defaults. */
     SettingsV1 old;
@@ -114,6 +130,9 @@ HAL_StatusTypeDef Settings_Save(const Settings *s)
     Settings tmp = *s;
     tmp.crc = _calcCrc(&tmp);
 
+    /* UART retries must not erase the page when the same config is resent. */
+    if (!Settings_IsValid(&tmp)) return HAL_ERROR;
+    if (!memcmp(&tmp, (const void *)SETTINGS_FLASH_PAGE_ADDR, sizeof(tmp))) return HAL_OK;
     status = HAL_FLASH_Unlock();
     if (status != HAL_OK) return status;
 
@@ -143,5 +162,6 @@ HAL_StatusTypeDef Settings_Save(const Settings *s)
     }
 
     HAL_FLASH_Lock();
-    return HAL_OK;
+    return memcmp(&tmp, (const void *)SETTINGS_FLASH_PAGE_ADDR, sizeof(tmp)) == 0
+        ? HAL_OK : HAL_ERROR;
 }

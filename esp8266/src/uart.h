@@ -5,6 +5,7 @@
 
 extern ProtoTelemetry g_telemetry;
 extern ProtoConfig    g_stm32_config;
+extern bool           g_config_dirty;
 extern bool           g_config_valid;
 extern bool           g_stm32_online;
 extern uint32_t       g_last_stm32_ms;

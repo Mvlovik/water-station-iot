@@ -29,6 +29,7 @@ typedef struct {
     float    pumpCurrentMax;      // Верхняя граница тока насоса, А
     float    wateringCurrentMin;  // Нижняя граница тока полива, А
     float    wateringCurrentMax;  // Верхняя граница тока полива, А
+    uint16_t vmin, vmax, vgain, reserved;
     uint32_t crc;          // CRC32 для проверки целостности
 } Settings;
 

@@ -1,0 +1,27 @@
+#include "../stm32/Core/Src/uart.c"
+#include <assert.h>
+
+void receive_on_esp(uint8_t byte);
+void receive_on_stm(uint8_t byte) { rx_feed(byte); }
+int HAL_UART_Transmit_IT(UART_HandleTypeDef* h, uint8_t* buf, uint16_t n)
+{
+    (void)h;
+    while (n--) receive_on_esp(*buf++);
+    return HAL_OK;
+}
+
+void echo_config_and_emit(void)
+{
+    UART_Command cmd;
+    assert(UART_read(&cmd));
+    assert(cmd.type == UART_CMD_SET_CONFIG && cmd.config.version == 2);
+    assert(cmd.config.vmin == 207 && cmd.config.vmax == 253 && cmd.config.vgain == 460);
+    UART_HandleTypeDef uart = {1};
+    UART_Init(&uart);
+    UART_sendConfig(&cmd.config, cmd.seq);
+    HAL_UART_TxCpltCallback(&uart);
+    ProtoTelemetry t = {.pump_current_ma=3100, .tick_ms=1234, .adc_rms_x10=5000,
+                        .mains_dv=2300, .mains_status=1};
+    UART_sendTelemetry(&t, 0);
+    HAL_UART_TxCpltCallback(&uart);
+}

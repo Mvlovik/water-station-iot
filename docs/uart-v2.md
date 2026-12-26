@@ -8,19 +8,19 @@ Frame:
 
 - `LEN` — payload length, 0..32.
 - `SEQ` — request sequence; periodic telemetry uses 0.
-- `CRC8` — Dallas/Maxim, poly `0x31`, init 0, over `VER, LEN, SEQ, CMD, PAYLOAD`.
+- `CRC8` — MSB-first, poly `0x31`, init 0, over `VER, LEN, SEQ, CMD, PAYLOAD`.
 - Multi-byte fields are little-endian.
 
 ## Commands
 
 | CMD | Name | Direction | Payload |
 |---|---|---|---|
-| `0x01` | TELEMETRY | STM32 → ESP | 17 bytes |
+| `0x01` | TELEMETRY | STM32 → ESP | 22 bytes |
 | `0x02` | EVENT | STM32 → ESP | 7 bytes |
-| `0x03` | CONFIG | STM32 → ESP | 17 bytes |
+| `0x03` | CONFIG | STM32 → ESP | 23 bytes |
 | `0x04` | SENSOR_EVENT | STM32 → ESP | 16 bytes |
 | `0x10` | GET_CONFIG | ESP → STM32 | — |
-| `0x11` | SET_CONFIG | ESP → STM32 | 17 bytes |
+| `0x11` | SET_CONFIG | ESP → STM32 | 23 bytes |
 | `0x12` | SET_PUMP_MODE | ESP → STM32 | mode |
 | `0x13` | SET_WATERING | ESP → STM32 | 0/1 |
 | `0x14` | SET_PRIORITY | ESP → STM32 | 0/1 |
@@ -30,7 +30,7 @@ Frame:
 
 `ACK.status`: 0 — OK, 1 — bad length, 2 — bad value, 3 — busy, 4 — internal.
 
-## Telemetry (17 bytes)
+## Telemetry (22 bytes)
 
 ```text
 pressure_cbar       u16   // 0.01 bar
@@ -43,6 +43,9 @@ pump_mode           u8
 priority            u8
 flags               u8
 tick_ms             u32
+mains_dv            u16   // 0.1 V RMS
+adc_rms_x10         u16   // AC component in 0.1 ADC counts, 65535 invalid
+mains_status        u8    // 0 uncalibrated, 1 normal, 2 low, 3 high, 4 invalid
 ```
 
 `flags`: bit0 pump actual, bit1 watering actual, bit2 pump requested,
@@ -79,10 +82,10 @@ A frozen pressure while the pump is **off** produces only a warning log;
 it does not stop the pump. If the pump starts and the pressure still does
 not change for 10 s, that becomes a fault.
 
-## Config (17 bytes)
+## Config (23 bytes)
 
 ```text
-version              u8
+version              u8    // 2
 pressure_on_cbar     u16
 pressure_off_cbar    u16
 pump_max_time_s      u32
@@ -90,6 +93,9 @@ pump_current_min_ca  u16   // 0.01 A
 pump_current_max_ca  u16
 watering_current_min_ca u16
 watering_current_max_ca u16
+vmin                 u16   // volts, inclusive
+vmax                 u16   // volts, inclusive
+vgain                u16   // mains mV / ADC count, 0 = uncalibrated
 ```
 
 `SET_CONFIG` is validated and saved to STM32 flash. `GET_CONFIG` is answered
@@ -125,10 +131,12 @@ a time; the other waits.
 
 ## ESP8266 link
 
-By default the ESP8266 is a WiFi station and a TCP client of the OpenWrt
-service (`host:8082`). In STA mode it does not run a web server. On WiFi or
-router/site failure it falls back to AP `Water Station` / `WaterStation`
-(`192.168.4.1`) with a minimal setup/monitoring page.
+ESP8266 works in STA mode only. No HTTP server or fallback AP.
+The bridge initiates a TCP connection to 192.168.10.1:8082. Reserve
+192.168.10.172 for its MAC. See the commissioning notes in README.md.
+Telemetry adds voltage, vrms10 and vstate. Config adds vmin, vmax and vgain.
+Both boards must be updated together. UART framing stays at version 2.
+CRC implementation is MSB-first with polynomial 0x31 and initial value zero.
 
 TCP framing between ESP8266 and OpenWrt is newline-delimited JSON:
 `hello`, `telemetry`, `config`, `history`, `log`, and `cmd`.

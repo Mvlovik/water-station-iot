@@ -14,6 +14,7 @@ static SoftwareSerial swSerial(UART_RX_PIN, UART_TX_PIN);
 
 ProtoTelemetry g_telemetry;
 ProtoConfig    g_stm32_config;
+bool           g_config_dirty = false;
 bool           g_config_valid = false;
 bool           g_stm32_online = false;
 uint32_t       g_last_stm32_ms = 0;
@@ -160,12 +161,13 @@ static void reset_parser(void)
 
 static void handle_frame(uint8_t cmd, uint8_t len, uint8_t seq)
 {
-    g_last_stm32_ms = millis();
-    g_stm32_online = true;
+
 
     switch (cmd) {
     case PROTO_CMD_TELEMETRY:
         if (len == sizeof(ProtoTelemetry)) {
+            g_last_stm32_ms = millis();
+            g_stm32_online = true;
             memcpy(&g_telemetry, s_payload, sizeof(ProtoTelemetry));
             Telemetry_OnFrame(g_telemetry);
             if (s_waiting && s_waiting_cmd.cmd == PROTO_CMD_GET_STATE &&
@@ -177,9 +179,9 @@ static void handle_frame(uint8_t cmd, uint8_t len, uint8_t seq)
         break;
 
     case PROTO_CMD_CONFIG:
-        if (len == sizeof(ProtoConfig)) {
+        if (len == sizeof(ProtoConfig) && s_payload[0] == 2) {
             memcpy(&g_stm32_config, s_payload, sizeof(ProtoConfig));
-            g_config_valid = true;
+            g_config_valid = g_config_dirty = true;
             if (s_waiting && s_waiting_cmd.cmd == PROTO_CMD_GET_CONFIG &&
                 s_waiting_cmd.seq == seq) {
                 s_waiting = false;
@@ -292,7 +294,7 @@ void UART_Loop(void)
     }
 
     if (millis() - g_last_stm32_ms > 3000) {
-        g_stm32_online = false;
+        g_stm32_online = g_config_valid = false;
     }
 
     process_queue();

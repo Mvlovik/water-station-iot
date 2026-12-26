@@ -1,7 +1,6 @@
 #include <Arduino.h>
 #include <string.h>
 
-#include "ap_server.h"
 #include "config.h"
 #include "log.h"
 #include "net.h"
@@ -51,17 +50,23 @@ static void send_live(void)
 
 static void send_history_backlog(void)
 {
-    while (Net_IsOnline() && Telemetry_HasUnsent()) {
+    if (Net_IsOnline() && Telemetry_HasUnsent()) {
         String s;
         uint16_t count = 0;
-        if (!Telemetry_BatchJson(s, 60, count)) break;
-        if (!Net_SendLine(s)) break;
+        if (!Telemetry_BatchJson(s, 40, count)) return;
+        if (!Net_SendLine(s)) return;
         Telemetry_CommitBatch(count);
     }
 }
 
 static void handle_set_config(const String &line)
 {
+    if (!g_stm32_online || !g_config_valid) return;
+    float vmin = g_stm32_config.vmin, vmax = g_stm32_config.vmax, vgain = g_stm32_config.vgain;
+    json_number(line, "vmin", vmin);
+    json_number(line, "vmax", vmax);
+    json_number(line, "vgain", vgain);
+    if (!(vmin >= 1 && vmin < vmax && vmax <= 400 && vgain >= 0 && vgain <= 10000)) return;
     float pon, poff, tmax, ipmin, ipmax, iwmin, iwmax;
     pon  = g_stm32_config.pressure_on_cbar / 100.0f;
     poff = g_stm32_config.pressure_off_cbar / 100.0f;
@@ -88,7 +93,10 @@ static void handle_set_config(const String &line)
 
     ProtoConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.version = 1;
+    cfg.version = 2;
+    cfg.vmin = (uint16_t)vmin;
+    cfg.vmax = (uint16_t)vmax;
+    cfg.vgain = (uint16_t)vgain;
     cfg.pressure_on_cbar  = (uint16_t)(pon * 100.0f + 0.5f);
     cfg.pressure_off_cbar = (uint16_t)(poff * 100.0f + 0.5f);
     cfg.pump_max_time_s   = (uint32_t)(tmax + 0.5f);
@@ -150,6 +158,41 @@ static void handle_command(String line)
     }
 }
 
+// One local provisioning line on the USB adapter, never echo the password.
+static void provision()
+{
+    static char line[110];
+    static size_t n;
+    while (Serial.available()) {
+        char c = Serial.read();
+        if (c == '\r') continue;
+        if (c != '\n') {
+            if (n < sizeof(line)) line[n++] = c;
+            continue;
+        }
+        if (n >= sizeof(line)) { n = 0; continue; }
+        line[n] = 0;
+        n = 0;
+        if (strncmp(line, "WIFI\t", 5)) continue;
+        char *ssid = line + 5;
+        char *pass = strchr(ssid, '\t');
+        if (!pass) continue;
+        *pass++ = 0;
+        if (!*ssid || strlen(ssid) > 32 || strlen(pass) > 64) continue;
+        AppConfig cfg = g_config;
+        memset(cfg.ssid, 0, sizeof(cfg.ssid));
+        memset(cfg.pass, 0, sizeof(cfg.pass));
+        strcpy(cfg.ssid, ssid);
+        strcpy(cfg.pass, pass);
+        memset(line, 0, sizeof(line));
+        if (Config_Save(cfg)) {
+            Serial.println("WiFi saved");
+            Serial.flush();
+            ESP.restart();
+        } else Serial.println("WiFi save failed");
+    }
+}
+
 void setup()
 {
     Serial.begin(115200);
@@ -167,6 +210,7 @@ void setup()
 
 void loop()
 {
+    provision();
     UART_Loop();
     Net_Loop();
     Log_Flush();
@@ -182,8 +226,9 @@ void loop()
         UART_RequestConfig();
     }
 
-    if (Net_IsAp()) {
-        AP_Loop();
+    if (g_config_dirty && Net_IsOnline()) {
+        send_config_if_valid();
+        g_config_dirty = false;
     }
 
     if (Net_ConsumeConnected()) {
@@ -197,15 +242,18 @@ void loop()
     if (Net_IsOnline()) {
         uint32_t now = millis();
 
-        if ((now - s_last_live) >= 2000u) {
+        static uint8_t lastState = 0;
+        if ((now - s_last_live) >= 1000u || lastState != g_telemetry.mains_status) {
+            lastState = g_telemetry.mains_status;
             s_last_live = now;
             send_live();
         }
 
-        if ((now - s_last_batch) >= 30000u) {
-            s_last_batch = now;
+        if (Telemetry_HasUnsent() && now - s_last_batch >= 10000u) {
             send_config_if_valid();
             send_history_backlog();
+            // Drain one packet per loop so UART reception is serviced in between.
+            s_last_batch = Telemetry_HasUnsent() ? now - 9900u : now;
         }
 
         String line;

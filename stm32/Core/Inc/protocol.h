@@ -9,7 +9,7 @@
  * Frame:
  *   0xAA | VER | LEN | SEQ | CMD | PAYLOAD[LEN] | CRC8
  *
- * CRC8: Dallas/Maxim, poly 0x31, init 0. Calculated over
+ * CRC8: MSB-first, poly 0x31, init 0. Calculated over
  * VER, LEN, SEQ, CMD and PAYLOAD.
  */
 
@@ -110,6 +110,9 @@ typedef struct {
     uint8_t  priority;
     uint8_t  flags;
     uint32_t tick_ms;
+    uint16_t mains_dv;         /* 0.1 V RMS */
+    uint16_t adc_rms_x10;      /* 0.1 count, 65535 invalid */
+    uint8_t mains_status;      /* 0 uncalibrated, 1 OK, 2 low, 3 high, 4 invalid */
 } ProtoTelemetry;
 
 typedef struct {
@@ -121,6 +124,8 @@ typedef struct {
     uint16_t pump_current_max_ca;
     uint16_t watering_current_min_ca;
     uint16_t watering_current_max_ca;
+    uint16_t vmin, vmax;       /* inclusive range in volts */
+    uint16_t vgain;            /* mains mV per ADC count, 0 until calibrated */
 } ProtoConfig;
 
 typedef struct {
@@ -148,8 +153,8 @@ typedef struct {
 
 #pragma pack(pop)
 
-_Static_assert(sizeof(ProtoTelemetry) == 17, "ProtoTelemetry size");
-_Static_assert(sizeof(ProtoConfig) == 17, "ProtoConfig size");
+_Static_assert(sizeof(ProtoTelemetry) == 22, "ProtoTelemetry size");
+_Static_assert(sizeof(ProtoConfig) == 23, "ProtoConfig size");
 _Static_assert(sizeof(ProtoAck) == 2, "ProtoAck size");
 _Static_assert(sizeof(ProtoEvent) == 7, "ProtoEvent size");
 _Static_assert(sizeof(ProtoSensorEvent) == 16, "ProtoSensorEvent size");
