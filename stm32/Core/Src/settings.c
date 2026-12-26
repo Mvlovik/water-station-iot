@@ -49,8 +49,8 @@ uint8_t Settings_ValuesValid(const Settings *s)
     if (s->pumpMaxTimeSession == 0)  return 0;
     if (s->pressureOn  >= s->pressureOff) return 0;
 
-    if (s->pressureOn > 10.0f) return 0;
-    if (s->pressureOff > 15.0f) return 0;
+    if (s->pressureOn > 4.9f) return 0;
+    if (s->pressureOff > 4.9f) return 0;
     if (s->pumpMaxTimeSession > 86400U) return 0;
 
     if (s->pumpCurrentMin < 0.0f) return 0;

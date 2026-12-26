@@ -18,7 +18,6 @@ IWDG_HandleTypeDef hiwdg;
 #define BTN_RESET_HOLD_MS  7000u
 #define OVERCURRENT_DEBOUNCE_MS   3000u
 #define LOWCURRENT_DEBOUNCE_MS    3000u
-#define XDB401_STALE_TIMEOUT_MS   10000u
 #define STICKING_SETTLE_MS   400u
 #define STARTUP_SETTLE_MS   2000u
 
@@ -152,6 +151,7 @@ int main(void)
     HAL_Delay(200);
 
     ACS_CalibrateZero(&acs1, 200);
+    HAL_IWDG_Refresh(&hiwdg);
     ACS_CalibrateZero(&acs2, 200);
 
     Button_Init(&btnWatering2, GPIOA, GPIO_PIN_9);
@@ -177,7 +177,11 @@ int main(void)
         ACS_Update(&acs1);
         ACS_Update(&acs2);
         uint32_t ms = HAL_GetTick();
-        if (ms != mains.last) mains_sample(&mains, ms, ACS_ReadRaw(&voltageAdc));
+        if (ms != mains.last) {
+            uint16_t sample = ACS_ReadRaw(&voltageAdc);
+            if (voltageAdc.readError) mains = (MainsWindow){ .last = ms, .rms10 = UINT16_MAX };
+            else mains_sample(&mains, ms, sample);
+        }
 
     	currentPump = ACS_GetCurrent(&acs1);
     	currentWatering = ACS_GetCurrent(&acs2);
@@ -191,8 +195,12 @@ int main(void)
         lastPressureBar = pressureSensor.lastPressureBar;
         lastTempC = pressureSensor.lastTemperatureC;
         handleSensorEvents();
-        //if (!XDB401_IsStale(&pressureSensor, XDB401_STALE_TIMEOUT_MS)) {
 
+        if (acs1.readError || acs1.calibrationFailed) pumpFaults |= PROTO_PF_CURRENT;
+        if (acs2.readError || acs2.calibrationFailed) {
+            wateringFaults |= PROTO_WF_CURRENT;
+            if (RelayControl_IsWateringActive()) RelayControl_WateringOff();
+        }
         if (pumpFaults == 0 && XDB401_IsDataValid(&pressureSensor)) {
             RelayControl_UpdatePump(lastPressureBar);
         } else if (RelayControl_IsPumpActive()) {
@@ -347,6 +355,10 @@ static void buildTelemetry(ProtoTelemetry *t)
     if (RelayControl_IsPumpActive())         flags |= PROTO_FLAG_PUMP_REQUESTED;
     if (RelayControl_IsWateringActive())     flags |= PROTO_FLAG_WATER_REQUESTED;
     if (XDB401_IsDataValid(&pressureSensor)) flags |= PROTO_FLAG_PRESSURE_VALID;
+    if (pressureSensor.tempValid &&
+        HAL_GetTick() - pressureSensor.lastTempReadTick < XDB401_VALID_TIMEOUT_MS)
+        flags |= PROTO_FLAG_TEMP_VALID;
+    if (pressureSensor.frozenWarned) flags |= PROTO_FLAG_PRESSURE_STATIC;
     if (btnEvt == BTN_EVENT_HOLD)            flags |= PROTO_FLAG_BUTTON_HOLD;
     t->flags = flags;
 
@@ -472,7 +484,7 @@ void calcUART(void)
         case UART_CMD_SET_PUMP_MODE:
             if (cmd.pump_mode > PROTO_PUMP_MODE_DISABLED) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_BAD_VALUE);
-            } else if (pumpFaults != 0 && cmd.pump_mode != PROTO_PUMP_MODE_DISABLED) {
+            } else if ((pumpFaults != 0 || !XDB401_IsDataValid(&pressureSensor)) && cmd.pump_mode != PROTO_PUMP_MODE_DISABLED) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_BUSY);
             } else {
                 RelayControl_SetPumpMode((RelayPumpMode)cmd.pump_mode, lastPressureBar);
@@ -588,11 +600,8 @@ void calcError(void)
         live_water |= PROTO_WF_CURRENT;
     }
 
-    if (XDB401_IsStale(&pressureSensor, XDB401_STALE_TIMEOUT_MS) ||
-        !XDB401_IsDataValid(&pressureSensor)) {
-        live_pump |= PROTO_PF_PRESSURE;
-    }
-
+    // The driver latches confirmed faults via handleSensorEvents().
+    // The main loop inhibits pumping even before the first valid sample.
     bool pumpJustTurnedOff = (now - s_pumpOffTick) < STICKING_SETTLE_MS;
     bool pumpStuckNow = !pupmIsActive && !pumpJustTurnedOff &&
                         (currentPump > CURRENT_PUMP_STICKING);

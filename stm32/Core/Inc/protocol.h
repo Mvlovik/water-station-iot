@@ -73,6 +73,8 @@ typedef enum {
 #define PROTO_FLAG_WATER_REQUESTED  (1u << 3)
 #define PROTO_FLAG_PRESSURE_VALID   (1u << 4)
 #define PROTO_FLAG_BUTTON_HOLD      (1u << 5)
+#define PROTO_FLAG_TEMP_VALID       (1u << 6)
+#define PROTO_FLAG_PRESSURE_STATIC  (1u << 7)
 
 /* SENSOR_EVENT.event */
 typedef enum {

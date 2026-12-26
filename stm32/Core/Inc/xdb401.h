@@ -8,6 +8,7 @@
 
 #define XDB401_I2C_ADDR     (0x7F << 1)
 /* XDB401 0-0.5 MPa (5 bar) per the board sensor */
+#define XDB401_MOTION_BAR 0.01f
 #define XDB401_FULLSCALE    0.5f
 #define XDB401_FILTER_SIZE  5
 #define XDB401_RECOVERY_THRESHOLD  8u
@@ -20,7 +21,7 @@
 /* Через сколько подряд неудач считаем датчик неисправным/отключённым */
 #define XDB401_FAIL_THRESHOLD      5u
 #define XDB401_MAX_STEP_BAR        2.0f
-#define XDB401_PLAUSIBILITY_OVERRIDE  3u
+#define XDB401_MAX_REJECTED  3u
 /* Если валидных чтений нет дольше этого времени - данные невалидны */
 #define XDB401_VALID_TIMEOUT_MS    3000u
 
@@ -116,17 +117,18 @@ typedef struct {
     uint32_t lastRawPressure;
     uint32_t lastRawChangeTick;
     uint32_t lastTempRaw;
-    uint32_t lastTempChangeTick;
+    uint32_t lastTempReadTick;
+    bool tempValid;
+    float motionReference;
     bool     frozen;
     bool     frozenWarned;
 
     XDB401_Health health;
     XDB401_Reason faultReason;
     uint32_t      faultStartTick;
-    uint32_t      faultRawPressure;
-    uint32_t      faultRawTemp;
+    float         faultPressure;
     bool          rawChangedSinceFault;
-    bool          tempChangedSinceFault;
+
     bool          faultPumpRunning;
     uint32_t      healthSinceTick;
     uint8_t       healthSamples;

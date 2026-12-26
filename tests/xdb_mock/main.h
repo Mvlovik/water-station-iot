@@ -1,0 +1,1 @@
+/* No board peripherals in the host simulation. */

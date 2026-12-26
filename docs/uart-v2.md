@@ -49,7 +49,12 @@ mains_status        u8    // 0 uncalibrated, 1 normal, 2 low, 3 high, 4 invalid
 ```
 
 `flags`: bit0 pump actual, bit1 watering actual, bit2 pump requested,
-bit3 watering requested, bit4 pressure valid, bit5 button hold.
+bit3 watering requested, bit4 pressure valid, bit5 button hold,
+bit6 XDB401 temperature valid, bit7 pressure unchanged while idle (warning).
+Treat pressure and temperature as independent measurements. Hide a value
+when its validity bit is clear or the station is offline. Older firmware
+does not set bit6 and therefore cannot confirm a fresh temperature.
+Temperature comes from the pressure transducer, not a separate water probe.
 
 ## Sensor events (16 bytes)
 

@@ -39,6 +39,10 @@ int main(void)
     assert(Settings_Save(&s) == HAL_OK && writes == 1);
     memset(&s, 0, sizeof(s));
     assert(Settings_Load(&s) == HAL_OK && s.vgain == 460 && s.vmax == 245);
+    s.pressureOff = 5.0f;
+    assert(Settings_Save(&s) == HAL_ERROR && writes == 1);
+    s.pressureOff = 4.9f;
+    assert(Settings_ValuesValid(&s));
     s.vmin = 245;
     assert(Settings_Save(&s) == HAL_ERROR && writes == 1);
     puts("Both previous settings formats, save/reload and range checks OK");

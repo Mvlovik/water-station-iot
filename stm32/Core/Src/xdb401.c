@@ -66,6 +66,10 @@ static void _pushEvent(XDB401_Handle *dev, XDB401_EventType type,
 
 static void _enterFault(XDB401_Handle *dev, XDB401_Reason reason, uint32_t now)
 {
+    // A second bus fault must not relax the frozen-sensor recovery check.
+    if (dev->health == XDB401_HEALTH_RECOVERED_PENDING &&
+        dev->faultReason == XDB401_REASON_FROZEN)
+        reason = XDB401_REASON_FROZEN;
     bool already = (dev->health == XDB401_HEALTH_FAULT ||
                     dev->health == XDB401_HEALTH_RECOVERING);
 
@@ -82,14 +86,13 @@ static void _enterFault(XDB401_Handle *dev, XDB401_Reason reason, uint32_t now)
         return;
     }
 
+    dev->tempValid = false;
     dev->health = XDB401_HEALTH_FAULT;
     dev->faultReason = reason;
     dev->frozen = (reason == XDB401_REASON_FROZEN);
     dev->faultStartTick = now;
-    dev->faultRawPressure = dev->lastRawPressure;
-    dev->faultRawTemp = dev->lastTempRaw;
+    dev->faultPressure = dev->lastPressureBar;
     dev->rawChangedSinceFault = false;
-    dev->tempChangedSinceFault = false;
     dev->faultPumpRunning = dev->pumpRunning;
     dev->healthSinceTick = 0;
     dev->healthSamples = 0;
@@ -102,7 +105,7 @@ static void _enterFault(XDB401_Handle *dev, XDB401_Reason reason, uint32_t now)
     /* Старые данные могли быть искажены - фильтр начинаем заново. */
     dev->historyIndex = 0;
     dev->historyCount = 0;
-    dev->implausibleStreak = XDB401_PLAUSIBILITY_OVERRIDE;
+    dev->implausibleStreak = 0;
 
     if (dev->consecutiveFailures < XDB401_FAIL_THRESHOLD) {
         dev->consecutiveFailures = XDB401_FAIL_THRESHOLD;
@@ -119,7 +122,7 @@ static bool _recoveryDataOk(const XDB401_Handle *dev)
 {
     if (dev->faultReason == XDB401_REASON_FROZEN) {
         /* Замороженное давление нельзя считать восстановленным,
-           пока 24-битный отсчёт реально не изменился. */
+           пока отфильтрованное давление не отличается от аварийного. */
         return dev->rawChangedSinceFault;
     }
     if ((dev->pumpRunning || dev->faultPumpRunning) &&
@@ -210,9 +213,6 @@ static void _checkFrozen(XDB401_Handle *dev, uint32_t now)
          dev->health == XDB401_HEALTH_SUSPECT ||
          dev->health == XDB401_HEALTH_RECOVERED_PENDING)) {
         uint32_t lastChange = dev->lastRawChangeTick;
-        if (dev->lastTempChangeTick > lastChange) {
-            lastChange = dev->lastTempChangeTick;
-        }
         if (_elapsed(now, lastChange) >= XDB401_FROZEN_IDLE_MS) {
             dev->frozenWarned = true;
             _pushEvent(dev, XDB401_EVT_FROZEN_WARN, XDB401_REASON_FROZEN,
@@ -372,7 +372,7 @@ void XDB401_Init(XDB401_Handle *dev, I2C_HandleTypeDef *hi2c) {
     dev->state = XDB401_IDLE;
     dev->lastValidReadTick = now;
     dev->lastRawChangeTick = now;
-    dev->lastTempChangeTick = now;
+    dev->lastTempReadTick = now;
     dev->health = XDB401_HEALTH_BOOT;
     dev->faultReason = XDB401_REASON_NONE;
     dev->recoveryPhase = RECOVERY_PHASE_SETUP;
@@ -385,11 +385,14 @@ void XDB401_SetPumpRunning(XDB401_Handle *dev, bool running) {
     if (running != dev->pumpRunning) {
         /* Новый цикл - даём полный таймаут на изменение давления. */
         dev->lastRawChangeTick = HAL_GetTick();
+        dev->motionReference = dev->lastPressureBar;
+        dev->frozenWarned = false;
     }
     dev->pumpRunning = running;
 }
 
 static void _countFailure(XDB401_Handle *dev) {
+    dev->tempValid = false;
     if (dev->consecutiveFailures < 255) dev->consecutiveFailures++;
 }
 
@@ -433,47 +436,36 @@ static HAL_StatusTypeDef _finishConversion(XDB401_Handle *dev) {
                          |  pressureData[2];
 
     uint32_t now = HAL_GetTick();
-    bool firstValid = !dev->hasValidReading;
-    bool rawChanged = firstValid || (pressureRAW != dev->lastRawPressure);
-    if (rawChanged) {
+    float pressureBarRaw = _convertPressure(pressureRAW) * 10.0f;
+    // Allow a small zero offset, never interpret a negative rail as low pressure.
+    if (pressureBarRaw < -0.05f) {
+        _enterFault(dev, XDB401_REASON_IMPLAUSIBLE, now);
+        dev->state = XDB401_IDLE;
+        return HAL_ERROR;
+    }
+    if (pressureBarRaw < 0) pressureBarRaw = 0;
+    if (dev->historyCount &&
+        fabsf(pressureBarRaw - dev->lastPressureBar) > XDB401_MAX_STEP_BAR) {
+        dev->tempValid = false;
+        if (++dev->implausibleStreak >= XDB401_MAX_REJECTED)
+            _enterFault(dev, XDB401_REASON_IMPLAUSIBLE, now);
+        dev->state = XDB401_IDLE;
+        return HAL_ERROR;
+    }
+    dev->implausibleStreak = 0;
+    dev->lastRawPressure = pressureRAW;
+    // Only accepted samples can prove motion. Accumulate gradual changes.
+    if (!dev->hasValidReading ||
+        fabsf(pressureBarRaw - dev->motionReference) >= XDB401_MOTION_BAR) {
+        dev->motionReference = pressureBarRaw;
         dev->lastRawChangeTick = now;
         dev->frozen = false;
         dev->frozenWarned = false;
     }
-    dev->lastRawPressure = pressureRAW;
-
-    float pressureMPa    = _convertPressure(pressureRAW);
-    float pressureBarRaw = pressureMPa * 10.0f;
-
-    bool plausible = !dev->hasValidReading
-                   || (fabsf(pressureBarRaw - dev->lastPressureBar) <= XDB401_MAX_STEP_BAR)
-                   || (dev->implausibleStreak >= XDB401_PLAUSIBILITY_OVERRIDE);
-
-    if (!plausible) {
-        /* Похоже на помеху на линии, а не реальный скачок давления -
-           не пускаем в усредняющий фильтр. I2C-транзакция сама по себе
-           успешна, поэтому consecutiveFailures не трогаем. */
-        if (dev->implausibleStreak < 255) dev->implausibleStreak++;
-        dev->state = XDB401_IDLE;
-        return HAL_OK;
-    }
-    dev->implausibleStreak = 0;
-
-    /* Только принятое (правдоподобное) чтение считается доказательством,
-       что датчик после аварии действительно ожил. Сравниваем с raw на
-       момент аварии, а не с предыдущим чтением: скачок мог быть отброшен
-       фильтром, а следующее значение уже совпадает с ним. */
-    if (dev->health == XDB401_HEALTH_FAULT ||
-        dev->health == XDB401_HEALTH_RECOVERING ||
-        dev->health == XDB401_HEALTH_RECOVERED_PENDING) {
-        if (pressureRAW != dev->faultRawPressure) {
-            dev->rawChangedSinceFault = true;
-        }
-    }
-
-    float filtered = _applyFilter(dev, pressureMPa);
-
-    dev->lastPressureBar     = filtered * 10.0f;
+    dev->lastPressureBar = _applyFilter(dev, pressureBarRaw);
+    // A single transient followed by the stuck value cannot unlock recovery.
+    dev->rawChangedSinceFault =
+        fabsf(dev->lastPressureBar - dev->faultPressure) >= XDB401_MOTION_BAR;
     dev->consecutiveFailures = 0;
     dev->hasValidReading     = true;
     dev->lastValidReadTick   = now;
@@ -488,20 +480,12 @@ static HAL_StatusTypeDef _finishConversion(XDB401_Handle *dev) {
     }
     if (status == HAL_OK) {
         uint16_t tempRAW = ((uint16_t)tempData[0] << 8) | tempData[1];
-        if (tempRAW != (uint16_t)dev->lastTempRaw) {
-            dev->lastTempChangeTick = now;
-            dev->frozenWarned = false;
-        }
-        if ((dev->health == XDB401_HEALTH_FAULT ||
-             dev->health == XDB401_HEALTH_RECOVERING ||
-             dev->health == XDB401_HEALTH_RECOVERED_PENDING) &&
-            tempRAW != (uint16_t)dev->faultRawTemp) {
-            dev->tempChangedSinceFault = true;
-        }
+        dev->lastTempReadTick = HAL_GetTick();
         dev->lastTempRaw = tempRAW;
         dev->lastTemperatureC = _convertTemperature(tempRAW);
     }
 
+    dev->tempValid = (status == HAL_OK);
     _healthOnValidSample(dev, now);
     dev->state = XDB401_IDLE;
     return HAL_OK;
@@ -559,12 +543,10 @@ HAL_StatusTypeDef XDB401_Poll(XDB401_Handle *dev) {
                 uint32_t done = HAL_GetTick();
 
                 /* Данные до сбоя могли быть искажены - сбрасываем фильтр
-                   и принимаем первое новое чтение без проверки на скачок.
-                   lastRawPressure НЕ сбрасываем: нужно видеть, изменился ли
-                   реально отсчёт после восстановления. */
+                   и принимаем первое новое чтение без проверки на скачок. */
                 dev->historyIndex      = 0;
                 dev->historyCount      = 0;
-                dev->implausibleStreak = XDB401_PLAUSIBILITY_OVERRIDE;
+                dev->implausibleStreak = 0;
 
                 /* Оставляем ошибки на пороге FAIL: пока не будет успешного
                    чтения, IsDataValid() остаётся false. */

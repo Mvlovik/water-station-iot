@@ -20,6 +20,8 @@ int main() {
     echo_config_and_emit();
     assert(g_config_valid && g_config_dirty && g_stm32_online);
     assert(g_stm32_config.vgain == 460 && g_stm32_config.vmax == 253);
+    assert(g_telemetry.temperature_cc == -250);
+    assert(g_telemetry.flags == (PROTO_FLAG_TEMP_VALID | PROTO_FLAG_PRESSURE_STATIC));
     assert(g_telemetry.mains_dv == 2300 && g_telemetry.mains_status == 1);
     assert(g_telemetry.adc_rms_x10 == 5000 && g_telemetry.pump_current_ma == 3100);
     clock_ms = 4000;

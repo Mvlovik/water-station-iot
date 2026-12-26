@@ -9,6 +9,7 @@ void ACS_Init(ACS_Handle* h, ADC_HandleTypeDef* hadc, uint32_t channel)
 {
     h->hadc = hadc;
     h->channel = channel;
+    h->readError = h->calibrationFailed = false;
 
     h->vref = 3.3f;
 
@@ -35,12 +36,16 @@ uint16_t ACS_ReadRaw(ACS_Handle* h)
     sConfig.Rank = ADC_RANK_CHANNEL_NUMBER;
     sConfig.SamplingTime = ADC_SAMPLETIME_41CYCLES_5;
 
-    HAL_ADC_ConfigChannel(h->hadc, &sConfig);
-
-    HAL_ADC_Start(h->hadc);
-    HAL_ADC_PollForConversion(h->hadc, HAL_MAX_DELAY);
+    h->readError = true;
+    if (HAL_ADC_ConfigChannel(h->hadc, &sConfig) != HAL_OK ||
+        HAL_ADC_Start(h->hadc) != HAL_OK ||
+        HAL_ADC_PollForConversion(h->hadc, 2u) != HAL_OK) {
+        HAL_ADC_Stop(h->hadc);
+        return 0;
+    }
     uint16_t value = HAL_ADC_GetValue(h->hadc);
-    HAL_ADC_Stop(h->hadc);
+    if (HAL_ADC_Stop(h->hadc) != HAL_OK) return 0;
+    h->readError = false;
 
     return value;
 }
@@ -53,6 +58,7 @@ float ACS_ReadVoltage(ACS_Handle* h)
 void ACS_Update(ACS_Handle* h)
 {
     float v_adc = ACS_ReadVoltage(h);
+    if (h->readError || h->calibrationFailed) return;
 
     // УБРАНО: возврат к "v_sensor"
     float dv = v_adc - h->zeroOffset;
@@ -89,6 +95,7 @@ float ACS_CalibrateZero(ACS_Handle* h, uint16_t samples)
     for (uint16_t i = 0; i < samples; i++)
     {
         sum += ACS_ReadVoltage(h);
+        if (h->readError) { h->calibrationFailed = true; return 0; }
         HAL_Delay(2);
     }
 

@@ -6,6 +6,7 @@
 typedef struct {
     ADC_HandleTypeDef* hadc;
     uint32_t channel;
+    bool readError, calibrationFailed;
 
     float vref;        // обычно 3.3
     float sensitivity; // В/А (например 0.066 для ACS712-30A)
