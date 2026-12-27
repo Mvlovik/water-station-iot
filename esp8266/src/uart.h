@@ -18,5 +18,6 @@ void UART_RequestState(void);
 void UART_SetConfig(const ProtoConfig &cfg);
 void UART_SetPumpMode(uint8_t mode);
 void UART_SetWatering(uint8_t on);
+void UART_SetLock(uint8_t command);
 void UART_SetPriority(uint8_t priority);
 void UART_ClearFaults(uint8_t mask);

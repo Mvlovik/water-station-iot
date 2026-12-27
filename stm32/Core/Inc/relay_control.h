@@ -38,6 +38,8 @@ typedef struct {
 
 /* ─── Инициализация ──────────────────────────────────────────────────────── */
 void RelayControl_Init(void);
+void RelayControl_SetLocks(uint8_t locks);
+void RelayControl_PressureFault(void);
 
 /* ─── Пороги давления ────────────────────────────────────────────────────── */
 void RelayControl_SetThresholds(float pressureOn, float pressureOff);

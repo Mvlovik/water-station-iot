@@ -43,7 +43,7 @@ void Settings_SetDefaults(Settings *s)
 
 uint8_t Settings_ValuesValid(const Settings *s)
 {
-    if (s->vmin < 1 || s->vmin >= s->vmax || s->vmax > 400 || s->vgain > 10000) return 0;
+    if (s->locks > 7 || s->vmin < 1 || s->vmin >= s->vmax || s->vmax > 400 || s->vgain > 10000) return 0;
     if (s->pressureOn  <= 0.0f)      return 0;
     if (s->pressureOff <= 0.0f)      return 0;
     if (s->pumpMaxTimeSession == 0)  return 0;
@@ -97,7 +97,7 @@ HAL_StatusTypeDef Settings_Load(Settings *s)
         s->vmin = 207;
         s->vmax = 253;
         s->vgain = 0;
-        s->reserved = 0;
+        s->locks = 0;
         s->crc = _calcCrc(s);
         if (Settings_ValuesValid(s)) return HAL_OK; /* persist on first edit */
     }
@@ -119,6 +119,9 @@ HAL_StatusTypeDef Settings_Load(Settings *s)
     }
 
     Settings_SetDefaults(s);
+    // An interrupted erase or bad CRC must not silently release a lock.
+    s->locks = 1;
+    s->crc = _calcCrc(s);
     return HAL_ERROR;
 }
 

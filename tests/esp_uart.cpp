@@ -5,6 +5,7 @@
 uint32_t clock_ms = 10;
 extern "C" void receive_on_esp(uint8_t byte) { feed(byte); }
 extern "C" void echo_config_and_emit();
+extern "C" void check_lock_frame();
 void Telemetry_OnFrame(const ProtoTelemetry&) {}
 void Telemetry_OnEvent(const ProtoEvent&) {}
 void Telemetry_OnSensorEvent(const ProtoSensorEvent&) {}
@@ -24,6 +25,9 @@ int main() {
     assert(g_telemetry.flags == (PROTO_FLAG_TEMP_VALID | PROTO_FLAG_PRESSURE_STATIC));
     assert(g_telemetry.mains_dv == 2300 && g_telemetry.mains_status == 1);
     assert(g_telemetry.adc_rms_x10 == 5000 && g_telemetry.pump_current_ma == 3100);
+    assert(g_telemetry.priority == (LOCK_SET | (LOCK_PUMP << 1)));
+    UART_SetLock(LOCK_SET | LOCK_STATION);
+    check_lock_frame();
     clock_ms = 4000;
     UART_Loop();
     assert(!g_stm32_online && !g_config_valid);

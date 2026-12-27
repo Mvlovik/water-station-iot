@@ -66,6 +66,7 @@ static uint32_t s_btnPressStartMs = 0;
 static bool s_resetFired    = false;
 
 bool errorStatus = false;
+static bool lockWriteFailed;
 uint8_t pumpFaults = 0;
 uint8_t wateringFaults = 0;
 
@@ -159,6 +160,7 @@ int main(void)
     XDB401_Init(&pressureSensor, &hi2c1);
 
     RelayControl_Init();
+    RelayControl_SetLocks(settings.locks);
     RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
     sendCurrentConfig(0);
 
@@ -259,7 +261,7 @@ void buttonTick(void) {
             // ничего не делаем (перезагрузка уже произошла)
         }
         else if (heldMs >= BTN_LONGPRESS_MS) {
-            if (wateringFaults == 0) {
+            if (wateringFaults == 0 && !(settings.locks & (LOCK_STATION | LOCK_WATER))) {
                 RelayControl_SetWateringPriority(true);
                 RelayControl_WateringOn();
             }
@@ -269,7 +271,7 @@ void buttonTick(void) {
                 RelayControl_WateringOff();
                 RelayControl_ResetPriority();
                 Speaker_BeepStartup(&speaker);
-            } else if (wateringFaults == 0) {
+            } else if (wateringFaults == 0 && !(settings.locks & (LOCK_STATION | LOCK_WATER))) {
                 RelayControl_ResetPriority();
                 RelayControl_WateringOn();
                 Speaker_BeepStartup(&speaker);
@@ -290,7 +292,7 @@ void buttonTick(void) {
         if (heldMs < BTN_LONGPRESS_MS) {   // короткое нажатие (< 3 с)
             if (RelayControl_IsWateringActive()) {
                 RelayControl_WateringOff();
-            } else if (wateringFaults == 0) {
+            } else if (wateringFaults == 0 && !(settings.locks & (LOCK_STATION | LOCK_WATER))) {
                 RelayControl_WateringOn();
             }
             Speaker_BeepStartup(&speaker);
@@ -347,7 +349,8 @@ static void buildTelemetry(ProtoTelemetry *t)
     t->pump_faults         = pumpFaults;
     t->watering_faults     = wateringFaults;
     t->pump_mode           = (uint8_t)RelayControl_GetPumpMode();
-    t->priority            = (RelayControl_GetPriority() == RELAY_PRIORITY_WATERING) ? 1u : 0u;
+    t->priority = (lockWriteFailed ? 0u : LOCK_SET) |
+                  (settings.locks << 1) | RelayControl_GetPriority();
 
     uint8_t flags = 0;
     if (RelayControl_IsPumpActuallyOn())     flags |= PROTO_FLAG_PUMP_ACTUAL;
@@ -418,7 +421,7 @@ static void handleSensorEvents(void)
 
         if (ev.type == XDB401_EVT_FAULT) {
             pumpFaults |= PROTO_PF_PRESSURE;
-            RelayControl_PumpOff();
+            RelayControl_PressureFault();
             errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
         } else if (ev.type == XDB401_EVT_RECOVERED) {
             /* Автоматически снимаем только аварию датчика давления.
@@ -426,11 +429,7 @@ static void handleSensorEvents(void)
             pumpFaults &= (uint8_t)~PROTO_PF_PRESSURE;
             errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
 
-            if (pumpFaults == 0 &&
-                RelayControl_GetPumpMode() != RELAY_PUMP_MODE_DISABLED) {
-                /* Давление подтверждено, возвращаем обычную автоматику. */
-                RelayControl_SetPumpMode(RELAY_PUMP_MODE_AUTO, lastPressureBar);
-            }
+            // The main loop re-evaluates AUTO only with valid pressure.
             if (!errorStatus) {
                 Speaker_Stop(&speaker);
             }
@@ -474,6 +473,7 @@ void calcUART(void)
             }
 
             settings = tmp;
+            lockWriteFailed = false;
             RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
             UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_OK);
             sendCurrentConfig(cmd.seq);
@@ -484,7 +484,7 @@ void calcUART(void)
         case UART_CMD_SET_PUMP_MODE:
             if (cmd.pump_mode > PROTO_PUMP_MODE_DISABLED) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_BAD_VALUE);
-            } else if ((pumpFaults != 0 || !XDB401_IsDataValid(&pressureSensor)) && cmd.pump_mode != PROTO_PUMP_MODE_DISABLED) {
+            } else if (((settings.locks & (LOCK_STATION | LOCK_PUMP)) || pumpFaults != 0 || !XDB401_IsDataValid(&pressureSensor)) && cmd.pump_mode != PROTO_PUMP_MODE_DISABLED) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_PUMP_MODE, PROTO_ACK_BUSY);
             } else {
                 RelayControl_SetPumpMode((RelayPumpMode)cmd.pump_mode, lastPressureBar);
@@ -495,7 +495,7 @@ void calcUART(void)
         case UART_CMD_SET_WATERING:
             if (cmd.watering_on > 1u) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_WATERING, PROTO_ACK_BAD_VALUE);
-            } else if (cmd.watering_on && wateringFaults != 0) {
+            } else if (cmd.watering_on && (wateringFaults || (settings.locks & (LOCK_STATION | LOCK_WATER)))) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_WATERING, PROTO_ACK_BUSY);
             } else {
                 if (cmd.watering_on) RelayControl_WateringOn();
@@ -503,6 +503,34 @@ void calcUART(void)
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_WATERING, PROTO_ACK_OK);
             }
             break;
+
+        case UART_CMD_SET_LOCK: {
+            uint8_t bit = cmd.lock & ~LOCK_SET;
+            if (bit != LOCK_STATION && bit != LOCK_PUMP && bit != LOCK_WATER) {
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_LOCK, PROTO_ACK_BAD_VALUE);
+                break;
+            }
+            Settings next = settings;
+            if (cmd.lock & LOCK_SET) {
+                next.locks |= bit;
+                RelayControl_SetLocks(next.locks);
+            } else {
+                next.locks &= ~bit;
+            }
+            if (Settings_Save(&next) != HAL_OK) {
+                // Keep all outputs inhibited after a failed flash transaction.
+                lockWriteFailed = true;
+                settings.locks = LOCK_ALL;
+                RelayControl_SetLocks(settings.locks);
+                UART_sendAck(cmd.seq, PROTO_CMD_SET_LOCK, PROTO_ACK_INTERNAL);
+                break;
+            }
+            lockWriteFailed = false;
+            settings.locks = next.locks;
+            RelayControl_SetLocks(settings.locks);
+            UART_sendAck(cmd.seq, PROTO_CMD_SET_LOCK, PROTO_ACK_OK);
+            break;
+        }
 
         case UART_CMD_SET_PRIORITY:
             if (cmd.priority > 1u) {

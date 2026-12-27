@@ -32,6 +32,8 @@ int main(void)
     memset(&s, 0, sizeof(s));
     assert(Settings_Load(&s) == HAL_OK);
     assert(s.pumpCurrentMax == 6.5f && s.pressureOff == 3.9f && s.vmin == 207);
+    assert(s.locks == 0);
+    s.locks = 5;
     s.vmin = 210;
     s.vmax = 245;
     s.vgain = 460;
@@ -39,11 +41,14 @@ int main(void)
     assert(Settings_Save(&s) == HAL_OK && writes == 1);
     memset(&s, 0, sizeof(s));
     assert(Settings_Load(&s) == HAL_OK && s.vgain == 460 && s.vmax == 245);
+    assert(s.locks == 5);
     s.pressureOff = 5.0f;
     assert(Settings_Save(&s) == HAL_ERROR && writes == 1);
     s.pressureOff = 4.9f;
     assert(Settings_ValuesValid(&s));
     s.vmin = 245;
     assert(Settings_Save(&s) == HAL_ERROR && writes == 1);
+    memset(page, 0xff, sizeof(page));
+    assert(Settings_Load(&s) == HAL_ERROR && s.locks == 1);
     puts("Both previous settings formats, save/reload and range checks OK");
 }

@@ -18,6 +18,7 @@ typedef enum {
     UART_CMD_SET_WATERING,
     UART_CMD_SET_PRIORITY,
     UART_CMD_CLEAR_FAULTS,
+    UART_CMD_SET_LOCK,
     UART_CMD_GET_STATE
 } UART_CmdType;
 
@@ -28,6 +29,7 @@ typedef struct {
     uint8_t      pump_mode;
     uint8_t      watering_on;
     uint8_t      priority;
+    uint8_t      lock;
     uint8_t      clear_mask;
 } UART_Command;
 

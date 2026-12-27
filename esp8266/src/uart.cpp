@@ -325,6 +325,11 @@ void UART_SetWatering(uint8_t on)
     enqueue(PROTO_CMD_SET_WATERING, &on, 1);
 }
 
+void UART_SetLock(uint8_t command)
+{
+    enqueue(PROTO_CMD_SET_LOCK, &command, 1);
+}
+
 void UART_SetPriority(uint8_t priority)
 {
     enqueue(PROTO_CMD_SET_PRIORITY, &priority, 1);

@@ -173,6 +173,12 @@ static void rx_dispatch(uint8_t cmd, uint8_t len, uint8_t seq)
         out.watering_on = s_rx_payload[0];
         break;
 
+    case PROTO_CMD_SET_LOCK:
+        if (len != 1) return;
+        out.type = UART_CMD_SET_LOCK;
+        out.lock = s_rx_payload[0];
+        break;
+
     case PROTO_CMD_SET_PRIORITY:
         if (len != 1) return;
         out.type = UART_CMD_SET_PRIORITY;

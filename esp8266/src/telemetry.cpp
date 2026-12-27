@@ -200,7 +200,11 @@ void Telemetry_LiveJson(String &out)
     out += ",\"pm\":";
     out += String(t.pump_mode);
     out += ",\"pr\":";
-    out += String(t.priority);
+    out += String(t.priority & 1u);
+    if (t.priority & LOCK_SET) {
+        out += ",\"locks\":";
+        out += String((t.priority >> 1) & LOCK_ALL);
+    }
     out += ",\"flags\":";
     out += String(t.flags);
     out += ",\"voltage\":";

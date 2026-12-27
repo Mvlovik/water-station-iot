@@ -125,7 +125,19 @@ static void handle_command(String line)
         cmd = line;
     }
 
-    if (cmd == "set_config") {
+    if (cmd == "lock_station") {
+        UART_SetLock(LOCK_SET | LOCK_STATION);
+    } else if (cmd == "unlock_station") {
+        UART_SetLock(LOCK_STATION);
+    } else if (cmd == "lock_pump") {
+        UART_SetLock(LOCK_SET | LOCK_PUMP);
+    } else if (cmd == "unlock_pump") {
+        UART_SetLock(LOCK_PUMP);
+    } else if (cmd == "lock_water") {
+        UART_SetLock(LOCK_SET | LOCK_WATER);
+    } else if (cmd == "unlock_water") {
+        UART_SetLock(LOCK_WATER);
+    } else if (cmd == "set_config") {
         handle_set_config(line);
     } else if (cmd.startsWith("set:")) {
         int comma = cmd.indexOf(',');

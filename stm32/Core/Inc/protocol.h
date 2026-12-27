@@ -31,6 +31,7 @@ typedef enum {
     PROTO_CMD_SET_PRIORITY   = 0x14,
     PROTO_CMD_CLEAR_FAULTS   = 0x15,
     PROTO_CMD_GET_STATE      = 0x16,
+    PROTO_CMD_SET_LOCK       = 0x17,
 
     PROTO_CMD_ACK            = 0x80
 } ProtoCmd;
@@ -67,6 +68,14 @@ typedef enum {
 #define PROTO_WF_TIMEOUT    (1u << 2)
 
 /* telemetry.flags */
+// SET_LOCK: one target bit plus bit 7 to lock. Telemetry: priority bit 0,
+// bit 7 indicates support, bits 1..3 contain the persisted lock mask.
+#define LOCK_STATION 1u
+#define LOCK_PUMP    2u
+#define LOCK_WATER   4u
+#define LOCK_ALL     7u
+#define LOCK_SET     0x80u
+
 #define PROTO_FLAG_PUMP_ACTUAL      (1u << 0)
 #define PROTO_FLAG_WATER_ACTUAL     (1u << 1)
 #define PROTO_FLAG_PUMP_REQUESTED   (1u << 2)
