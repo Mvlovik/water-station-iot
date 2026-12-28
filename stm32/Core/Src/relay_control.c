@@ -245,8 +245,10 @@ void RelayControl_Tick(void)
         HAL_GPIO_WritePin(RELAY_PUMP_PORT, RELAY_PUMP_PIN,
                            pumpDesiredPhysical ? GPIO_PIN_SET : GPIO_PIN_RESET);
         s_pumpLastToggleMs = HAL_GetTick();
+#ifndef WATER_STANDALONE
         UART_sendEventPump(PUMP_ID_RECEIVER, pumpWanted, s_pumpPhysicalOn,
                             Timer_GetSessionSeconds(&s_pumpTimer));
+#endif
     }
 
     /* Насос полива */
@@ -255,8 +257,10 @@ void RelayControl_Tick(void)
         HAL_GPIO_WritePin(RELAY_WATERING_PORT, RELAY_WATERING_PIN,
                            wateringDesiredPhysical ? GPIO_PIN_SET : GPIO_PIN_RESET);
         s_wateringLastToggleMs = HAL_GetTick();
+#ifndef WATER_STANDALONE
         UART_sendEventPump(PUMP_ID_WATERING, wateringWanted, s_wateringPhysicalOn,
                             Timer_GetSessionSeconds(&s_wateringTimer));
+#endif
     }
 }
 

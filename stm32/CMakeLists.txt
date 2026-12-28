@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 
 project(Water LANGUAGES C ASM)
+option(WATER_STANDALONE "Local pressure control and buttons, no ESP8266" OFF)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -36,7 +37,7 @@ set(CORE_SOURCES
     Core/Src/syscalls.c
     Core/Src/sysmem.c
     Core/Src/system_stm32f0xx.c
-    Core/Src/uart.c
+    $<$<NOT:$<BOOL:${WATER_STANDALONE}>>:Core/Src/uart.c>
     Core/Src/xdb401.c
 )
 
@@ -81,6 +82,7 @@ target_include_directories(Water PRIVATE
 )
 
 target_compile_definitions(Water PRIVATE
+    $<$<BOOL:${WATER_STANDALONE}>:WATER_STANDALONE>
     USE_HAL_DRIVER
     STM32F042x6
 )

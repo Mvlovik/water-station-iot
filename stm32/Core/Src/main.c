@@ -56,9 +56,13 @@ static uint32_t s_pumpOnTick            = 0;
 bool wateringIsActive = false;
 bool pupmIsActive = false;
 volatile uint32_t systemTick            = 0;
+#ifndef WATER_STANDALONE
 volatile uint32_t lastTelemetrySend     = 0;
+#endif
 volatile uint32_t lastLedBlink          = 0;
+#ifndef WATER_STANDALONE
 const uint32_t TELEMETRY_INTERVAL_MS    = 200;
+#endif
 void MX_IWDG_Init(void);
 
 
@@ -66,7 +70,9 @@ static uint32_t s_btnPressStartMs = 0;
 static bool s_resetFired    = false;
 
 bool errorStatus = false;
+#ifndef WATER_STANDALONE
 static bool lockWriteFailed;
+#endif
 uint8_t pumpFaults = 0;
 uint8_t wateringFaults = 0;
 
@@ -77,7 +83,9 @@ static uint32_t s_btnTogglePressStartMs = 0;   // время начала наж
 I2C_HandleTypeDef hi2c1;
 ADC_HandleTypeDef hadc;
 TIM_HandleTypeDef htim2;
+#ifndef WATER_STANDALONE
 UART_HandleTypeDef huart2;
+#endif
 XDB401_Handle pressureSensor;
 Speaker_Handle speaker;
 Settings           settings;
@@ -95,17 +103,23 @@ static void MX_GPIO_Init(void);
 static void MX_ADC_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM1_Speaker_Init(void);
+#ifndef WATER_STANDALONE
 static void MX_USART2_UART_Init(void);
+#endif
 static void I2C_BusReset(void);
 static bool _debounce(bool conditionNow, uint32_t *sinceTick, uint32_t debounceMs);
 void ledTick(void);
 void calcError(void);
+#ifndef WATER_STANDALONE
 void telemetryTick(void);
 void calcUART(void);
+#endif
 void buttonTick(void);
+#ifndef WATER_STANDALONE
 static void sendCurrentConfig(uint8_t seq);
 static void buildTelemetry(ProtoTelemetry *t);
 static void clearFaults(uint8_t mask);
+#endif
 static void handleSensorEvents(void);
 
 int main(void)
@@ -113,13 +127,17 @@ int main(void)
     HAL_Init();
 
     HAL_NVIC_SetPriority(SysTick_IRQn, 0, 0);
+#ifndef WATER_STANDALONE
     HAL_NVIC_SetPriority(USART2_IRQn, 2, 0);
+#endif
     HAL_NVIC_SetPriority(TIM2_IRQn, 1, 0);
 
 
     MX_IWDG_Init();
     SystemClock_Config();
+#ifndef WATER_STANDALONE
     __HAL_RCC_USART2_CLK_ENABLE();
+#endif
     MX_GPIO_Init();
 
     MX_I2C1_Init();
@@ -127,14 +145,22 @@ int main(void)
     MX_ADC_Init();
     MX_TIM2_Init();
     MX_TIM1_Speaker_Init();
+#ifndef WATER_STANDALONE
     MX_USART2_UART_Init();
 
     HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);
     HAL_NVIC_EnableIRQ(USART2_IRQn);
 
     UART_Init(&huart2);
+#endif
 
+#ifdef WATER_STANDALONE
+    // Keep the original flash record intact. Only discard remote lock bits
+    // in RAM when the CRC and measured limits are valid.
+    if (Settings_Load(&settings) == HAL_OK) settings.locks = 0;
+#else
     if (Settings_Load(&settings) != HAL_OK) Settings_Save(&settings);
+#endif
 
     /*
     uint32_t storedError = 0;
@@ -162,7 +188,9 @@ int main(void)
     RelayControl_Init();
     RelayControl_SetLocks(settings.locks);
     RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
+#ifndef WATER_STANDALONE
     sendCurrentConfig(0);
+#endif
 
 	Speaker_Init(&speaker, &htim1, TIM_CHANNEL_1);
 	Speaker_BeepStartup(&speaker);
@@ -170,7 +198,9 @@ int main(void)
 
 
     while (1) {
+#ifndef WATER_STANDALONE
         UART_Poll();
+#endif
         Speaker_Update(&speaker);
         ledTick();
 
@@ -190,7 +220,9 @@ int main(void)
     	pupmIsActive = RelayControl_IsPumpActive();
     	wateringIsActive = RelayControl_IsWateringActive();
 
+#ifndef WATER_STANDALONE
         if (UART_isAvailable()) calcUART();
+#endif
 
         buttonTick();
 
@@ -230,7 +262,9 @@ int main(void)
         }
         s_wateringWasActuallyOn = wateringActuallyOn;
 
+#ifndef WATER_STANDALONE
 		telemetryTick();
+#endif
 
         if (HAL_GetTick() > 1000) calcError();
 
@@ -302,6 +336,7 @@ void buttonTick(void) {
 
 }
 
+#ifndef WATER_STANDALONE
 static int16_t clamp_current_ma(float amps)
 {
     if (amps > 32.767f) amps = 32.767f;
@@ -402,12 +437,14 @@ static void clearFaults(uint8_t mask)
         Speaker_Stop(&speaker);
     }
 }
+#endif
 
 static void handleSensorEvents(void)
 {
     XDB401_Event ev;
 
     while (XDB401_ConsumeEvent(&pressureSensor, &ev)) {
+#ifndef WATER_STANDALONE
         ProtoSensorEvent out;
         memset(&out, 0, sizeof(out));
         out.event          = (uint8_t)ev.type;
@@ -418,6 +455,7 @@ static void handleSensorEvents(void)
         out.duration_s     = ev.durationS;
         out.raw_pressure   = ev.rawPressure;
         UART_sendSensorEvent(&out);
+#endif
 
         if (ev.type == XDB401_EVT_FAULT) {
             pumpFaults |= PROTO_PF_PRESSURE;
@@ -437,6 +475,7 @@ static void handleSensorEvents(void)
     }
 }
 
+#ifndef WATER_STANDALONE
 void calcUART(void)
 {
     UART_Command cmd;
@@ -571,6 +610,7 @@ void telemetryTick(void)
     buildTelemetry(&t);
     UART_sendTelemetry(&t, 0);
 }
+#endif
 
 void ledTick(void)
 {
@@ -731,12 +771,14 @@ static void MX_GPIO_Init(void)
     GPIO_InitStruct.Pull = GPIO_NOPULL;
     HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
+#ifndef WATER_STANDALONE
     GPIO_InitStruct.Pin       = GPIO_PIN_2;
     GPIO_InitStruct.Mode      = GPIO_MODE_AF_PP;
     GPIO_InitStruct.Pull      = GPIO_PULLUP;
     GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_HIGH;
     GPIO_InitStruct.Alternate = GPIO_AF1_USART2;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+#endif
 
     GPIO_InitStruct.Pin   = GPIO_PIN_3;
 	GPIO_InitStruct.Mode  = GPIO_MODE_OUTPUT_PP;
@@ -781,6 +823,7 @@ void MX_I2C1_Init(void)
     HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0);
 }
 
+#ifndef WATER_STANDALONE
 static void MX_USART2_UART_Init(void)
 {
     huart2.Instance          = USART2;
@@ -794,6 +837,7 @@ static void MX_USART2_UART_Init(void)
 
     if (HAL_UART_Init(&huart2) != HAL_OK) Error_Handler();
 }
+#endif
 
 static void MX_TIM2_Init(void)
 {
@@ -864,10 +908,12 @@ void TIM2_IRQHandler(void)
     HAL_TIM_IRQHandler(&htim2);
 }
 
+#ifndef WATER_STANDALONE
 void USART2_IRQHandler(void)
 {
     HAL_UART_IRQHandler(&huart2);
 }
+#endif
 
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
