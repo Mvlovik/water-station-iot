@@ -14,7 +14,8 @@ void echo_config_and_emit(void)
 {
     UART_Command cmd;
     assert(UART_read(&cmd));
-    assert(cmd.type == UART_CMD_SET_CONFIG && cmd.config.version == 2);
+    assert(cmd.type == UART_CMD_SET_CONFIG && cmd.config.version == 4 && cmd.config.protections == 9);
+    assert(cmd.config.pumpTrip == 12 && cmd.config.lowDelay == 25);
     assert(cmd.config.vmin == 207 && cmd.config.vmax == 253 && cmd.config.vgain == 460);
     UART_HandleTypeDef uart = {1};
     UART_Init(&uart);

@@ -51,5 +51,20 @@ int main(void) {
     RelayControl_SetPumpMode(RELAY_PUMP_MODE_AUTO, 1);
     RelayControl_Tick();
     assert(pins == GPIO_PIN_4 && !RelayControl_IsWateringActive());
+    RelayControl_InhibitVoltage(true);
+    RelayControl_Tick();
+    assert(!pins);
+    RelayControl_SetLocks(0);
+    RelayControl_WateringOn();
+    RelayControl_SetWateringPriority(true);
+    ms += 2000;
+    RelayControl_Tick();
+    assert(!pins);
+    RelayControl_InhibitVoltage(false);
+    RelayControl_Tick();
+    assert(pins == GPIO_PIN_5);
+    RelayControl_InhibitVoltage(true);
+    RelayControl_Tick();
+    assert(!pins);
     puts("Immediate shutoff, priority, automatic, manual and nested locks OK");
 }

@@ -71,9 +71,9 @@ bool Config_Save(const AppConfig &cfg)
     tmp.host[sizeof(tmp.host) - 1] = '\0';
     tmp.device[sizeof(tmp.device) - 1] = '\0';
 
-    File f = LittleFS.open(kConfigPath, "w");
+    File f = LittleFS.open("/config.new", "w");
     if (!f) return false;
     size_t n = f.write((const uint8_t *)&tmp, sizeof(tmp));
     f.close();
-    return n == sizeof(tmp);
+    return n == sizeof(tmp) && LittleFS.rename("/config.new", kConfigPath);
 }

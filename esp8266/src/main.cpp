@@ -59,7 +59,7 @@ static void send_history_backlog(void)
     }
 }
 
-static void handle_set_config(const String &line)
+static void handle_set_config(const String &line, bool pressureOnly = false)
 {
     if (!g_stm32_online || !g_config_valid) return;
     float vmin = g_stm32_config.vmin, vmax = g_stm32_config.vmax, vgain = g_stm32_config.vgain;
@@ -91,9 +91,24 @@ static void handle_set_config(const String &line)
         return;
     }
 
-    ProtoConfig cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.version = 2;
+    ProtoConfig cfg = g_stm32_config;
+    if (g_stm32_config.version != 4) return;
+    cfg.version = 4;
+    float mask;
+    if (!pressureOnly) {
+        if (!json_number(line,"protections",mask) || !(mask>=0 && mask<=15) || (int)mask!=mask) return;
+        cfg.protections=(uint8_t)mask;
+    }
+    auto threshold = [&](const char *key, uint8_t limit, uint8_t &field) {
+        float n;
+        if (!json_number(line, key, n) || !(n >= 1 && n <= limit) || (int)n != n) return false;
+        field = (uint8_t)n;
+        return true;
+    };
+    if (!pressureOnly && (!threshold("pumpTrip", 255, cfg.pumpTrip) ||
+        !threshold("waterTrip", 255, cfg.waterTrip) ||
+        !threshold("lowDelay", 100, cfg.lowDelay) ||
+        !threshold("highDelay", 100, cfg.highDelay))) return;
     cfg.vmin = (uint16_t)vmin;
     cfg.vmax = (uint16_t)vmax;
     cfg.vgain = (uint16_t)vgain;
@@ -144,7 +159,7 @@ static void handle_command(String line)
         if (comma < 0) return;
         String fake = "{\"cmd\":\"set_config\",\"pon\":" + cmd.substring(4, comma) +
                       ",\"poff\":" + cmd.substring(comma + 1) + "}";
-        handle_set_config(fake);
+        handle_set_config(fake, true);
     } else if (cmd == "pump_fill" || cmd == "pump_on") {
         UART_SetPumpMode(PROTO_PUMP_MODE_FILL);
     } else if (cmd == "pump_wait_low") {
@@ -185,6 +200,7 @@ static void provision()
         if (n >= sizeof(line)) { n = 0; continue; }
         line[n] = 0;
         n = 0;
+        if (!strcmp(line,"APKEY")) { Net_PrintAPKey(); continue; }
         if (strncmp(line, "WIFI\t", 5)) continue;
         char *ssid = line + 5;
         char *pass = strchr(ssid, '\t');

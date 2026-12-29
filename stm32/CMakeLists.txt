@@ -30,7 +30,6 @@ set(CORE_SOURCES
     Core/Src/main.c
     Core/Src/relay_control.c
     Core/Src/settings.c
-    Core/Src/speaker.c
     Core/Src/stm32f0xx_hal_msp.c
     Core/Src/stm32f0xx_it.c
     Core/Src/syscalls.c

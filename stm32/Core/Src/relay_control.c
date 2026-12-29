@@ -25,7 +25,12 @@ static uint32_t s_wateringLastToggleMs = 0;
 static RelayPriority s_priority = RELAY_PRIORITY_PUMP;
 static RelayPumpMode s_pumpMode = RELAY_PUMP_MODE_AUTO;
 static bool s_waitLowArmed = false;
-static bool pumpLocked, wateringLocked;
+static bool pumpLocked, wateringLocked, voltageInhibit;
+
+void RelayControl_InhibitVoltage(bool inhibit)
+{
+    voltageInhibit = inhibit;
+}
 
 void RelayControl_SetLocks(uint8_t locks)
 {
@@ -221,8 +226,8 @@ void RelayControl_UpdatePump(float pressureBar)
 
 void RelayControl_Tick(void)
 {
-    bool pumpWanted     = !pumpLocked && s_pumpTimer.isActive;
-    bool wateringWanted = !wateringLocked && s_wateringTimer.isActive;
+    bool pumpWanted     = !voltageInhibit && !pumpLocked && s_pumpTimer.isActive;
+    bool wateringWanted = !voltageInhibit && !wateringLocked && s_wateringTimer.isActive;
 
     bool pumpDesiredPhysical;
     bool wateringDesiredPhysical;
@@ -240,7 +245,7 @@ void RelayControl_Tick(void)
     }
 
     /* Насос ресивера */
-    if (pumpDesiredPhysical != s_pumpPhysicalOn && (pumpLocked || CanToggle(s_pumpLastToggleMs))) {
+    if (pumpDesiredPhysical != s_pumpPhysicalOn && (voltageInhibit || pumpLocked || CanToggle(s_pumpLastToggleMs))) {
         s_pumpPhysicalOn = pumpDesiredPhysical;
         HAL_GPIO_WritePin(RELAY_PUMP_PORT, RELAY_PUMP_PIN,
                            pumpDesiredPhysical ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -250,7 +255,7 @@ void RelayControl_Tick(void)
     }
 
     /* Насос полива */
-    if (wateringDesiredPhysical != s_wateringPhysicalOn && (wateringLocked || CanToggle(s_wateringLastToggleMs))) {
+    if (wateringDesiredPhysical != s_wateringPhysicalOn && (voltageInhibit || wateringLocked || CanToggle(s_wateringLastToggleMs))) {
         s_wateringPhysicalOn = wateringDesiredPhysical;
         HAL_GPIO_WritePin(RELAY_WATERING_PORT, RELAY_WATERING_PIN,
                            wateringDesiredPhysical ? GPIO_PIN_SET : GPIO_PIN_RESET);
@@ -338,7 +343,7 @@ uint32_t RelayControl_GetWateringSessionSeconds(void) { return Timer_GetSessionS
 void RelayControl_ResetPumpCounters(void)
 {
     uint32_t startMs   = s_pumpTimer.sessionStartMs;
-    bool     isActive  = !pumpLocked && s_pumpTimer.isActive;
+    bool     isActive  = !voltageInhibit && !pumpLocked && s_pumpTimer.isActive;
     s_pumpTimer        = (RelayTimer_Handle){0};
     if (isActive) {
         s_pumpTimer.isActive       = true;
@@ -349,7 +354,7 @@ void RelayControl_ResetPumpCounters(void)
 void RelayControl_ResetWateringCounters(void)
 {
     uint32_t startMs  = s_wateringTimer.sessionStartMs;
-    bool     isActive = !wateringLocked && s_wateringTimer.isActive;
+    bool     isActive = !voltageInhibit && !wateringLocked && s_wateringTimer.isActive;
     s_wateringTimer   = (RelayTimer_Handle){0};
     if (isActive) {
         s_wateringTimer.isActive       = true;
