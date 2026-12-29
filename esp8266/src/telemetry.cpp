@@ -240,6 +240,17 @@ void Telemetry_ConfigJson(String &out)
     out += String(g_stm32_config.vmax);
     out += ",\"vgain\":";
     out += String(g_stm32_config.vgain);
+    out += ",\"pumpTrip\":";
+    out += String(g_stm32_config.pumpTrip);
+    out += ",\"waterTrip\":";
+    out += String(g_stm32_config.waterTrip);
+    out += ",\"lowDelay\":";
+    out += String(g_stm32_config.lowDelay);
+    out += ",\"highDelay\":";
+    out += String(g_stm32_config.highDelay);
+    out += ",\"protections\":";
+    out += String(g_stm32_config.version==4 ? (int)g_stm32_config.protections : -1);
+
     out += "}";
 }
 

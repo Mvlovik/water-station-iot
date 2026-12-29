@@ -11,6 +11,11 @@
 
 #define SETTINGS_MAGIC             0xDEADBEEFUL
 
+#define GUARD_VOLTAGE 1u
+#define GUARD_PUMP_LOW 2u
+#define GUARD_WATER_LOW 4u
+#define GUARD_TIMEOUT 8u
+#define GUARD_DEFAULT 14u
 // Значения по умолчанию
 #define SETTINGS_DEFAULT_P_ON      2.0f
 #define SETTINGS_DEFAULT_P_OFF     3.5f
@@ -30,6 +35,9 @@ typedef struct {
     float    wateringCurrentMin;  // Нижняя граница тока полива, А
     float    wateringCurrentMax;  // Верхняя граница тока полива, А
     uint16_t vmin, vmax, vgain, locks;
+    uint8_t pumpTrip, waterTrip;   // 0.1 A with relay off
+    uint8_t lowDelay, highDelay;    // 0.1 s
+    uint32_t protections;     // GUARD_*; aligned flash word
     uint32_t crc;          // CRC32 для проверки целостности
 } Settings;
 

@@ -179,8 +179,11 @@ static void handle_frame(uint8_t cmd, uint8_t len, uint8_t seq)
         break;
 
     case PROTO_CMD_CONFIG:
-        if (len == sizeof(ProtoConfig) && s_payload[0] == 2) {
-            memcpy(&g_stm32_config, s_payload, sizeof(ProtoConfig));
+        if ((len == sizeof(ProtoConfig) && s_payload[0] == 4) ||
+            (len == 27 && s_payload[0] == 3) ||
+            (len == 23 && s_payload[0] == 2)) {
+            memset(&g_stm32_config, 0, sizeof(g_stm32_config));
+            memcpy(&g_stm32_config, s_payload, len);
             g_config_valid = g_config_dirty = true;
             if (s_waiting && s_waiting_cmd.cmd == PROTO_CMD_GET_CONFIG &&
                 s_waiting_cmd.seq == seq) {

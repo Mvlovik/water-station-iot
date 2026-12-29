@@ -57,6 +57,8 @@ typedef enum {
 } ProtoPriority;
 
 /* pumpFaults */
+#define PROTO_PF_VOLTAGE (1u << 4)
+#define PROTO_WF_VOLTAGE (1u << 3)
 #define PROTO_PF_TIMEOUT    (1u << 0)
 #define PROTO_PF_PRESSURE   (1u << 1)
 #define PROTO_PF_CURRENT    (1u << 2)
@@ -137,6 +139,8 @@ typedef struct {
     uint16_t watering_current_max_ca;
     uint16_t vmin, vmax;       /* inclusive range in volts */
     uint16_t vgain;            /* mains mV per ADC count, 0 until calibrated */
+    uint8_t pumpTrip, waterTrip, lowDelay, highDelay; /* 0.1 A, 0.1 s */
+    uint8_t protections;
 } ProtoConfig;
 
 typedef struct {
@@ -165,7 +169,7 @@ typedef struct {
 #pragma pack(pop)
 
 _Static_assert(sizeof(ProtoTelemetry) == 22, "ProtoTelemetry size");
-_Static_assert(sizeof(ProtoConfig) == 23, "ProtoConfig size");
+_Static_assert(sizeof(ProtoConfig) == 28, "ProtoConfig size");
 _Static_assert(sizeof(ProtoAck) == 2, "ProtoAck size");
 _Static_assert(sizeof(ProtoEvent) == 7, "ProtoEvent size");
 _Static_assert(sizeof(ProtoSensorEvent) == 16, "ProtoSensorEvent size");

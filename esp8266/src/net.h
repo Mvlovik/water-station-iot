@@ -10,3 +10,5 @@ bool Net_ConsumeConnected(void);
 
 bool Net_SendLine(const String &line);
 bool Net_PollLine(String &line);
+
+void Net_PrintAPKey();

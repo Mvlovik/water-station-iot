@@ -10,19 +10,13 @@
 #include "mains.h"
 #include "uart.h"
 #include "protocol.h"
-#include "speaker.h"
 //#include "error_store.h"
 IWDG_HandleTypeDef hiwdg;
 
 #define BTN_LONGPRESS_MS   3000u
 #define BTN_RESET_HOLD_MS  7000u
-#define OVERCURRENT_DEBOUNCE_MS   3000u
-#define LOWCURRENT_DEBOUNCE_MS    3000u
 #define STICKING_SETTLE_MS   400u
 #define STARTUP_SETTLE_MS   2000u
-
-#define CURRENT_PUMP_STICKING 1.5f
-#define CURRENT_WATERING_STICKING 1.5f
 
 _Static_assert((int)XDB401_EVT_FAULT       == (int)PROTO_SENSOR_EVT_FAULT, "sensor event fault");
 _Static_assert((int)XDB401_EVT_RECOVERED   == (int)PROTO_SENSOR_EVT_RECOVERED, "sensor event recovered");
@@ -65,7 +59,6 @@ const uint32_t TELEMETRY_INTERVAL_MS    = 200;
 #endif
 void MX_IWDG_Init(void);
 
-
 static uint32_t s_btnPressStartMs = 0;
 static bool s_resetFired    = false;
 
@@ -87,11 +80,9 @@ TIM_HandleTypeDef htim2;
 UART_HandleTypeDef huart2;
 #endif
 XDB401_Handle pressureSensor;
-Speaker_Handle speaker;
 Settings           settings;
 static MainsWindow mains = { .rms10 = UINT16_MAX };
 static ACS_Handle voltageAdc;
-TIM_HandleTypeDef htim1;
 ACS_Handle acs1;
 ACS_Handle acs2;
 //IWDG_HandleTypeDef hiwdg;
@@ -102,7 +93,6 @@ static void MX_GPIO_Init(void);
 
 static void MX_ADC_Init(void);
 static void MX_TIM2_Init(void);
-static void MX_TIM1_Speaker_Init(void);
 #ifndef WATER_STANDALONE
 static void MX_USART2_UART_Init(void);
 #endif
@@ -122,6 +112,24 @@ static void clearFaults(uint8_t mask);
 #endif
 static void handleSensorEvents(void);
 
+// Fail closed during acquisition. A trip stays latched until an explicit reset.
+static void voltageGuard(void)
+{
+    uint16_t dv;
+    uint8_t state = mains_state(mains.rms10, settings.vgain, settings.vmin, settings.vmax, &dv);
+    bool bad = (settings.protections & GUARD_VOLTAGE) && state != 1;
+    static bool acquired;
+    if (state == 1) acquired = true;
+    if (bad && (acquired || state != 4 || HAL_GetTick() > 4000u)) {
+        pumpFaults |= PROTO_PF_VOLTAGE;
+        wateringFaults |= PROTO_WF_VOLTAGE;
+        RelayControl_PumpOff();
+        RelayControl_WateringOff();
+    }
+    RelayControl_InhibitVoltage(bad || (pumpFaults & PROTO_PF_VOLTAGE) ||
+                                (wateringFaults & PROTO_WF_VOLTAGE));
+}
+
 int main(void)
 {
     HAL_Init();
@@ -131,7 +139,6 @@ int main(void)
     HAL_NVIC_SetPriority(USART2_IRQn, 2, 0);
 #endif
     HAL_NVIC_SetPriority(TIM2_IRQn, 1, 0);
-
 
     MX_IWDG_Init();
     SystemClock_Config();
@@ -144,7 +151,6 @@ int main(void)
     I2C_BusReset();
     MX_ADC_Init();
     MX_TIM2_Init();
-    MX_TIM1_Speaker_Init();
 #ifndef WATER_STANDALONE
     MX_USART2_UART_Init();
 
@@ -186,22 +192,17 @@ int main(void)
     XDB401_Init(&pressureSensor, &hi2c1);
 
     RelayControl_Init();
+    voltageGuard();
     RelayControl_SetLocks(settings.locks);
     RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
 #ifndef WATER_STANDALONE
     sendCurrentConfig(0);
 #endif
 
-	Speaker_Init(&speaker, &htim1, TIM_CHANNEL_1);
-	Speaker_BeepStartup(&speaker);
-	if (errorStatus) Speaker_StartAlarm(&speaker);
-
-
     while (1) {
 #ifndef WATER_STANDALONE
         UART_Poll();
 #endif
-        Speaker_Update(&speaker);
         ledTick();
 
         XDB401_SetPumpRunning(&pressureSensor, RelayControl_IsPumpActuallyOn());
@@ -241,7 +242,7 @@ int main(void)
             RelayControl_PumpOff();
         }
 
-
+        voltageGuard();
         RelayControl_Tick();
 
         bool pumpActuallyOn = RelayControl_IsPumpActuallyOn();
@@ -304,11 +305,9 @@ void buttonTick(void) {
             if (RelayControl_IsWateringActive()) {
                 RelayControl_WateringOff();
                 RelayControl_ResetPriority();
-                Speaker_BeepStartup(&speaker);
             } else if (wateringFaults == 0 && !(settings.locks & (LOCK_STATION | LOCK_WATER))) {
                 RelayControl_ResetPriority();
                 RelayControl_WateringOn();
-                Speaker_BeepStartup(&speaker);
             }
         }
         s_resetFired = false;
@@ -329,7 +328,6 @@ void buttonTick(void) {
             } else if (wateringFaults == 0 && !(settings.locks & (LOCK_STATION | LOCK_WATER))) {
                 RelayControl_WateringOn();
             }
-            Speaker_BeepStartup(&speaker);
         }
 
     }
@@ -355,7 +353,12 @@ static void sendCurrentConfig(uint8_t seq)
 {
     ProtoConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.version = 2;
+    cfg.version = 4;
+    cfg.protections = settings.protections;
+    cfg.pumpTrip = settings.pumpTrip;
+    cfg.waterTrip = settings.waterTrip;
+    cfg.lowDelay = settings.lowDelay;
+    cfg.highDelay = settings.highDelay;
     cfg.vmin = settings.vmin;
     cfg.vmax = settings.vmax;
     cfg.vgain = settings.vgain;
@@ -433,9 +436,6 @@ static void clearFaults(uint8_t mask)
     s_pumpStuckTick = s_wateringStuckTick = 0;
 
     errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
-    if (!errorStatus) {
-        Speaker_Stop(&speaker);
-    }
 }
 #endif
 
@@ -468,9 +468,6 @@ static void handleSensorEvents(void)
             errorStatus = (pumpFaults != 0) || (wateringFaults != 0);
 
             // The main loop re-evaluates AUTO only with valid pressure.
-            if (!errorStatus) {
-                Speaker_Stop(&speaker);
-            }
         }
     }
 }
@@ -501,7 +498,12 @@ void calcUART(void)
             tmp.vmin = cmd.config.vmin;
             tmp.vmax = cmd.config.vmax;
             tmp.vgain = cmd.config.vgain;
-            if (cmd.config.version != 2 || !Settings_ValuesValid(&tmp)) {
+            tmp.pumpTrip = cmd.config.pumpTrip;
+            tmp.waterTrip = cmd.config.waterTrip;
+            tmp.lowDelay = cmd.config.lowDelay;
+            tmp.highDelay = cmd.config.highDelay;
+            tmp.protections = cmd.config.protections;
+            if (cmd.config.version != 4 || !Settings_ValuesValid(&tmp)) {
                 UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_BAD_VALUE);
                 break;
             }
@@ -516,7 +518,6 @@ void calcUART(void)
             RelayControl_SetThresholds(settings.pressureOn, settings.pressureOff);
             UART_sendAck(cmd.seq, PROTO_CMD_SET_CONFIG, PROTO_ACK_OK);
             sendCurrentConfig(cmd.seq);
-            Speaker_BeepStartup(&speaker);
             break;
         }
 
@@ -615,7 +616,9 @@ void telemetryTick(void)
 void ledTick(void)
 {
     uint32_t now = HAL_GetTick();
-    if (errorStatus) {
+    uint16_t dv;
+    uint8_t voltage = mains_state(mains.rms10, settings.vgain, settings.vmin, settings.vmax, &dv);
+    if (errorStatus || voltage == 2 || voltage == 3) {
         if ((now - lastLedBlink) >= 300) {
             lastLedBlink = now;
             HAL_GPIO_WritePin(
@@ -626,7 +629,7 @@ void ledTick(void)
         return;
     }
 
-    if (wateringIsActive || pupmIsActive) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
+    if (s_wateringWasActuallyOn || s_pumpWasActuallyOn) HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_SET);
     else HAL_GPIO_WritePin(GPIOB, GPIO_PIN_3, GPIO_PIN_RESET);
 }
 
@@ -636,50 +639,50 @@ void calcError(void)
     uint8_t live_water = 0;
     uint32_t now = HAL_GetTick();
 
-    if (pupmIsActive &&
-        RelayControl_GetPumpSessionSeconds() > settings.pumpMaxTimeSession) {
+    if ((settings.protections & GUARD_TIMEOUT) && pupmIsActive &&
+        RelayControl_GetPumpSessionSeconds() >= settings.pumpMaxTimeSession) {
         live_pump |= PROTO_PF_TIMEOUT;
     }
 
-    bool pumpOverNow = pupmIsActive && (currentPump > settings.pumpCurrentMax);
-    if (_debounce(pumpOverNow, &s_pumpOverTick, OVERCURRENT_DEBOUNCE_MS)) {
+    bool pumpOverNow = s_pumpWasActuallyOn && (currentPump > settings.pumpCurrentMax);
+    if (_debounce(pumpOverNow, &s_pumpOverTick, settings.highDelay * 100u)) {
         live_pump |= PROTO_PF_CURRENT;
     }
 
-    bool pumpLowNow = pupmIsActive
+    bool pumpLowNow = (settings.protections & GUARD_PUMP_LOW) && pupmIsActive
                    && RelayControl_IsPumpActuallyOn()
                    && ((now - s_pumpOnTick) > STARTUP_SETTLE_MS)
                    && (currentPump < settings.pumpCurrentMin);
-    if (_debounce(pumpLowNow, &s_pumpLowTick, LOWCURRENT_DEBOUNCE_MS)) {
+    if (_debounce(pumpLowNow, &s_pumpLowTick, settings.lowDelay * 100u)) {
         live_pump |= PROTO_PF_CURRENT;
     }
 
-    bool wateringLowNow = wateringIsActive
+    bool wateringLowNow = (settings.protections & GUARD_WATER_LOW) && wateringIsActive
                        && RelayControl_IsWateringActuallyOn()
                        && ((now - s_wateringOnTick) > STARTUP_SETTLE_MS)
                        && (currentWatering < settings.wateringCurrentMin);
-    if (_debounce(wateringLowNow, &s_wateringLowTick, LOWCURRENT_DEBOUNCE_MS)) {
+    if (_debounce(wateringLowNow, &s_wateringLowTick, settings.lowDelay * 100u)) {
         live_water |= PROTO_WF_CURRENT;
     }
 
-    bool wateringOverNow = wateringIsActive &&
+    bool wateringOverNow = s_wateringWasActuallyOn &&
                            (currentWatering > settings.wateringCurrentMax);
-    if (_debounce(wateringOverNow, &s_wateringOverTick, OVERCURRENT_DEBOUNCE_MS)) {
+    if (_debounce(wateringOverNow, &s_wateringOverTick, settings.highDelay * 100u)) {
         live_water |= PROTO_WF_CURRENT;
     }
 
     // The driver latches confirmed faults via handleSensorEvents().
     // The main loop inhibits pumping even before the first valid sample.
     bool pumpJustTurnedOff = (now - s_pumpOffTick) < STICKING_SETTLE_MS;
-    bool pumpStuckNow = !pupmIsActive && !pumpJustTurnedOff &&
-                        (currentPump > CURRENT_PUMP_STICKING);
+    bool pumpStuckNow = !s_pumpWasActuallyOn && !pumpJustTurnedOff &&
+                        (currentPump > settings.pumpTrip * 0.1f);
     if (_debounce(pumpStuckNow, &s_pumpStuckTick, 1000u)) {
         live_pump |= PROTO_PF_STICKING;
     }
 
     bool wateringJustTurnedOff = (now - s_wateringOffTick) < STICKING_SETTLE_MS;
-    bool wateringStuckNow = !wateringIsActive && !wateringJustTurnedOff &&
-                            (currentWatering > CURRENT_WATERING_STICKING);
+    bool wateringStuckNow = !s_wateringWasActuallyOn && !wateringJustTurnedOff &&
+                            (currentWatering > settings.waterTrip * 0.1f);
     if (_debounce(wateringStuckNow, &s_wateringStuckTick, 1000u)) {
         live_water |= PROTO_WF_STICKING;
     }
@@ -695,11 +698,6 @@ void calcError(void)
         RelayControl_PumpOff();
     }
 
-    if (errorStatus) {
-        Speaker_StartAlarm(&speaker);
-    } else {
-        Speaker_Stop(&speaker);
-    }
 }
 
 void SystemClock_Config(void)
@@ -746,13 +744,11 @@ static void MX_GPIO_Init(void)
     GPIO_InitStruct.Pull = GPIO_PULLUP;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-
     GPIO_InitStruct.Pin       = GPIO_PIN_8;
     GPIO_InitStruct.Mode      = GPIO_MODE_INPUT;
     GPIO_InitStruct.Pull      = GPIO_PULLUP;     // подтяжка к питанию (кнопка на землю)
     GPIO_InitStruct.Speed     = GPIO_SPEED_FREQ_LOW;
     HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
-
 
     GPIO_InitStruct.Pin  = GPIO_PIN_0;
     GPIO_InitStruct.Mode = GPIO_MODE_ANALOG;
@@ -864,39 +860,7 @@ static void MX_TIM2_Init(void)
 
     HAL_TIM_Base_Start_IT(&htim2);
 }
-static void MX_TIM1_Speaker_Init(void)
-{
-    __HAL_RCC_TIM1_CLK_ENABLE();
 
-    TIM_OC_InitTypeDef sConfigOC = {0};
-
-    htim1.Instance               = TIM1;
-    htim1.Init.Prescaler         = 0;
-    htim1.Init.CounterMode       = TIM_COUNTERMODE_UP;
-    // SystemCoreClock (HSI=8МГц, как в вашем SystemClock_Config) / 2700Гц - 1
-    htim1.Init.Period            = (SystemCoreClock / 2700) - 1;
-    htim1.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
-    htim1.Init.RepetitionCounter = 0;
-    htim1.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-    if (HAL_TIM_PWM_Init(&htim1) != HAL_OK) Error_Handler();
-
-    sConfigOC.OCMode       = TIM_OCMODE_PWM1;
-    sConfigOC.Pulse        = htim1.Init.Period / 2; // скважность 50%
-    sConfigOC.OCPolarity   = TIM_OCPOLARITY_HIGH;
-    sConfigOC.OCFastMode   = TIM_OCFAST_DISABLE;
-    sConfigOC.OCNPolarity  = TIM_OCNPOLARITY_HIGH;
-    sConfigOC.OCIdleState  = TIM_OCIDLESTATE_RESET;
-    sConfigOC.OCNIdleState = TIM_OCNIDLESTATE_RESET;
-    if (HAL_TIM_PWM_ConfigChannel(&htim1, &sConfigOC, TIM_CHANNEL_1) != HAL_OK) Error_Handler();
-
-    /* TIM1 - advanced-control таймер, для вывода на пин обязательно
-       нужно включить главный выход (Main Output Enable) */
-    HAL_TIMEx_MasterConfigSynchronization(&htim1, &(TIM_MasterConfigTypeDef){
-        .MasterOutputTrigger = TIM_TRGO_RESET,
-        .MasterSlaveMode     = TIM_MASTERSLAVEMODE_DISABLE
-    });
-    __HAL_TIM_MOE_ENABLE(&htim1);
-}
 void Error_Handler(void)
 {
     __disable_irq();

@@ -25,9 +25,17 @@ static uint32_t _calcCrc(const Settings *s)
 // ----------------------------------------------------------------
 // Публичные функции
 // ----------------------------------------------------------------
+static void trip_defaults(Settings *s)
+{
+    s->protections = GUARD_DEFAULT;
+    s->pumpTrip = s->waterTrip = 15;
+    s->lowDelay = s->highDelay = 30;
+}
+
 void Settings_SetDefaults(Settings *s)
 {
     memset(s, 0, sizeof(*s));
+    trip_defaults(s);
     s->magic       = SETTINGS_MAGIC;
     s->vmin = 207;
     s->vmax = 253;
@@ -43,6 +51,9 @@ void Settings_SetDefaults(Settings *s)
 
 uint8_t Settings_ValuesValid(const Settings *s)
 {
+    if (s->protections > 15 || ((s->protections & GUARD_VOLTAGE) && !s->vgain)) return 0;
+    if (!s->pumpTrip || !s->waterTrip || !s->lowDelay || !s->highDelay ||
+        s->lowDelay > 100 || s->highDelay > 100) return 0;
     if (s->locks > 7 || s->vmin < 1 || s->vmin >= s->vmax || s->vmax > 400 || s->vgain > 10000) return 0;
     if (s->pressureOn  <= 0.0f)      return 0;
     if (s->pressureOff <= 0.0f)      return 0;
@@ -91,9 +102,23 @@ HAL_StatusTypeDef Settings_Load(Settings *s)
 
     /* The previous CRC occupied the first four bytes of the new tail. */
     uint32_t previous_crc;
+    if (s->magic == SETTINGS_MAGIC &&
+        s->protections == _crc32((const uint8_t *)s, offsetof(Settings, protections))) {
+        s->protections = GUARD_DEFAULT;
+        s->crc = _calcCrc(s);
+        if (Settings_ValuesValid(s)) return HAL_OK;
+    }
+    memcpy(&previous_crc, &s->pumpTrip, sizeof(previous_crc));
+    if (s->magic == SETTINGS_MAGIC &&
+        previous_crc == _crc32((const uint8_t *)s, offsetof(Settings, pumpTrip))) {
+        trip_defaults(s);
+        s->crc = _calcCrc(s);
+        if (Settings_ValuesValid(s)) return HAL_OK;
+    }
     memcpy(&previous_crc, &s->vmin, sizeof(previous_crc));
     if (s->magic == SETTINGS_MAGIC &&
         previous_crc == _crc32((const uint8_t *)s, offsetof(Settings, vmin))) {
+        trip_defaults(s);
         s->vmin = 207;
         s->vmax = 253;
         s->vgain = 0;

@@ -134,6 +134,8 @@ struct ProtoConfig {
     uint16_t watering_current_max_ca;
     uint16_t vmin, vmax;       /* inclusive range in volts */
     uint16_t vgain;            /* mains mV per ADC count, 0 until calibrated */
+    uint8_t pumpTrip, waterTrip, lowDelay, highDelay; /* 0.1 A, 0.1 s */
+    uint8_t protections;
 };
 
 struct ProtoAck {
@@ -162,7 +164,7 @@ struct ProtoSensorEvent {
 #pragma pack(pop)
 
 static_assert(sizeof(ProtoTelemetry) == 22, "ProtoTelemetry size");
-static_assert(sizeof(ProtoConfig) == 23, "ProtoConfig size");
+static_assert(sizeof(ProtoConfig) == 28, "ProtoConfig size");
 static_assert(sizeof(ProtoAck) == 2, "ProtoAck size");
 static_assert(sizeof(ProtoEvent) == 7, "ProtoEvent size");
 static_assert(sizeof(ProtoSensorEvent) == 16, "ProtoSensorEvent size");
